@@ -21,7 +21,7 @@ def test_config_yaml_loads():
 
 def test_env_example_has_secret_slots():
     text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
-    assert "GROQ_API_KEY=" in text
+    assert "NVIDIA_API_KEY=" in text
 
 
 def test_requirements_lists_phase1_dependencies():

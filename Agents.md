@@ -242,6 +242,7 @@ Before each phase, state a short plan. After it, run the tests and show the resu
 > 2. `app/tools/registry.py`: a registry where each tool is registered with the single agent allowed to call it. Calling a tool from any other agent raises `PermissionError` and writes an audit record. `execute_action` must not be callable by any agent, only by the Approval Gate.
 > 3. Implement all tools in the tools table. They call the mock APIs through HTTPX, never the database directly. Read-only tools must be incapable of writing.
 > 4. Every tool call is logged to an append-only JSONL audit log with `trace_id`, agent, tool, inputs, outputs and latency, after redaction.
+> 5. Change all the instances of Groq used in this repo and change it in such a way that it will now support Nvidia Nim, instead of  Groq
 >
 > **Tests required:** each injection string is flagged, secrets and emails never survive redaction, oversized input is rejected, an agent calling another agent's tool is blocked, no agent can call `execute_action`, and tools never open the database.
 >

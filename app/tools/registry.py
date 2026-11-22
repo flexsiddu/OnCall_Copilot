@@ -1,0 +1,139 @@
+"""Tool registry for OnCall Copilot.
+
+Each tool is registered with the single agent allowed to call it. Calling a
+tool from any other agent raises ``PermissionError`` and writes an audit
+record. ``execute_action`` is registered with no agent, so it cannot be
+called through this registry by anyone -- only the Approval Gate calls it
+directly.
+
+Every allowed call is logged to the append-only JSONL audit log with
+``trace_id``, agent, tool, inputs, outputs and latency, after redaction.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .audit import AuditLogger
+from ..guard import redact_value
+
+
+@dataclass
+class ToolEntry:
+    """A registered tool and its permissions."""
+
+    name: str
+    func: Callable[..., Any]
+    agent: str | None  # None => no agent may call it through the registry
+    access: str  # "read" or "write"
+
+
+class ToolRegistry:
+    """Registry mapping tool names to their permitted agent and callable."""
+
+    def __init__(self, audit_logger: AuditLogger) -> None:
+        self._entries: dict[str, ToolEntry] = {}
+        self._audit = audit_logger
+
+    # ------------------------------------------------------------------ #
+    # Registration
+    # ------------------------------------------------------------------ #
+
+    def register(
+        self,
+        name: str,
+        func: Callable[..., Any],
+        agent: str | None = None,
+        access: str = "read",
+    ) -> None:
+        """Register *func* as tool *name*.
+
+        *agent* is the single agent allowed to call it. Pass ``agent=None``
+        for ``execute_action`` so that no agent can call it through the
+        registry.
+        """
+        self._entries[name] = ToolEntry(name=name, func=func, agent=agent, access=access)
+
+    def tool_names(self) -> list[str]:
+        return sorted(self._entries)
+
+    def entry(self, name: str) -> ToolEntry | None:
+        return self._entries.get(name)
+
+    # ------------------------------------------------------------------ #
+    # Calling
+    # ------------------------------------------------------------------ #
+
+    def call(
+        self,
+        trace_id: str,
+        agent: str,
+        name: str,
+        **inputs: Any,
+    ) -> Any:
+        """Call tool *name* as *agent*, enforcing the allowlist.
+
+        Raises ``KeyError`` if the tool is unknown and ``PermissionError`` if
+        *agent* is not the registered agent (or the tool has no registered
+        agent, as with ``execute_action``).
+        """
+        entry = self._entries.get(name)
+        if entry is None:
+            raise KeyError(f"Unknown tool: {name}")
+
+        # Strip the HTTP client (infrastructure, not a tool input) before
+        # redacting/auditing, but keep it for the actual function call.
+        http_client = inputs.pop("client", None)
+
+        # Redact inputs before any audit logging.
+        redacted_inputs = redact_value(inputs)
+
+        # Permission check.
+        if entry.agent is None or entry.agent != agent:
+            self._audit.log(
+                trace_id=trace_id,
+                agent=agent,
+                tool=name,
+                inputs=redacted_inputs,
+                outputs=None,
+                latency_ms=0.0,
+                denied=True,
+                error=False,
+            )
+            raise PermissionError(
+                f"Agent '{agent}' is not permitted to call '{name}' "
+                f"(registered agent: {entry.agent!r})"
+            )
+
+        # Execute and audit.
+        start = time.perf_counter()
+        try:
+            outputs = entry.func(**{**inputs, "client": http_client} if http_client is not None else inputs)
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            redacted_outputs = redact_value(outputs)
+            self._audit.log(
+                trace_id=trace_id,
+                agent=agent,
+                tool=name,
+                inputs=redacted_inputs,
+                outputs=redacted_outputs,
+                latency_ms=latency_ms,
+                denied=False,
+                error=False,
+            )
+            return outputs
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = (time.perf_counter() - start) * 1000.0
+            self._audit.log(
+                trace_id=trace_id,
+                agent=agent,
+                tool=name,
+                inputs=redacted_inputs,
+                outputs=str(exc),
+                latency_ms=latency_ms,
+                denied=False,
+                error=True,
+            )
+            raise

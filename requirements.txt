@@ -9,7 +9,7 @@ python-dotenv
 pyyaml
 
 # Later phases (not imported yet):
-#   groq        -> Phase 3 (LLM client, native tool calling)
-#   tenacity    -> Phase 3 (retries with exponential backoff)
-#   langfuse    -> Phase 6 (tracing)
-#   streamlit   -> Phase 6 (UI)
+#   openai   -> Phase 3 (Nvidia NIM client, OpenAI-compatible API)
+#   tenacity -> Phase 3 (retries with exponential backoff)
+#   langfuse -> Phase 6 (tracing)
+#   streamlit -> Phase 6 (UI)

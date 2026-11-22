@@ -1,15 +1,18 @@
 # OnCall Copilot configuration.
 # Model IDs live here and are never hard-coded in code (AGENTS.md rule 8).
-# TODO(Phase 3): verify the currently available Groq models and their
-# tool-calling support in the Groq console before wiring the LLM layer.
+# Nvidia NIM models are served through an OpenAI-compatible API at the
+# nim_base_url below. The API key comes from the NVIDIA_API_KEY env var.
 
 models:
-  primary: "llama-3.3-70b-versatile"   # larger model for diagnosis
-  fallback: "llama-3.1-8b-instant"     # used after 2 failed retries
-  classifier: "llama-3.1-8b-instant"   # small, fast model
-  diagnosis: "llama-3.3-70b-versatile"
-  ticket_summary: "llama-3.1-8b-instant"
-  report: "llama-3.1-8b-instant"
+  primary: "meta/llama-3.3-70b-instruct"      # larger model for diagnosis
+  fallback: "meta/llama-3.1-8b-instruct"      # used after 2 failed retries
+  classifier: "meta/llama-3.1-8b-instruct"    # small, fast model
+  diagnosis: "meta/llama-3.3-70b-instruct"
+  ticket_summary: "meta/llama-3.1-8b-instruct"
+  report: "meta/llama-3.1-8b-instruct"
+
+nim:
+  base_url: "https://integrate.api.nvidia.com/v1"
 
 budgets:
   token_budget_per_incident: 20000
