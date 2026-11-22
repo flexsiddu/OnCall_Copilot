@@ -1,0 +1,35 @@
+{
+  "id": "EVAL-005",
+  "name": "Model rate-limited during an incident",
+  "alert": {
+    "service": "payments",
+    "message": "payment gateway latency above 5000ms",
+    "latency_ms": 5200
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:50:00Z", "level": "WARN", "service": "payments", "message": "payment gateway latency rising: 2100ms"},
+    {"timestamp": "2026-11-22T18:54:00Z", "level": "WARN", "service": "payments", "message": "payment gateway latency at 3600ms"},
+    {"timestamp": "2026-11-22T18:57:00Z", "level": "ERROR", "service": "payments", "message": "request to processor timed out after 5000ms"},
+    {"timestamp": "2026-11-22T18:58:00Z", "level": "ERROR", "service": "payments", "message": "payment gateway latency 5200ms exceeded alert threshold"},
+    {"timestamp": "2026-11-22T18:59:00Z", "level": "WARN", "service": "payments", "message": "upstream provider reports degraded capacity"},
+    {"timestamp": "2026-11-22T19:00:00Z", "level": "ERROR", "service": "payments", "message": "payment success rate dropping; latency sustained above 5000ms"}
+  ],
+  "metrics": [
+    {"name": "payment_gateway_latency_ms", "unit": "ms", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 2100},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 3600},
+      {"timestamp": "2026-11-22T18:57:00Z", "value": 5000},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 5200},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 5350}
+    ]},
+    {"name": "payment_success_rate", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 99.1},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 97.4},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 93.2},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 89.8}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-5001", "service": "payments", "version": "v3.4.1", "commit": "aa1b2c3", "status": "succeeded", "started_at": "2026-11-15T09:00:00Z", "finished_at": "2026-11-15T09:04:00Z", "author": "morgan"}
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "id": "EVAL-007",
+  "name": "Gradual OOM crashes across workers",
+  "alert": {
+    "service": "worker",
+    "message": "worker container killed",
+    "exit_code": 137
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:40:00Z", "level": "INFO", "service": "worker", "message": "Deploy v3.2.0 finished successfully (commit f1a2b3c)"},
+    {"timestamp": "2026-11-22T18:45:00Z", "level": "WARN", "service": "worker", "message": "worker-1 memory usage at 68%"},
+    {"timestamp": "2026-11-22T18:50:00Z", "level": "WARN", "service": "worker", "message": "worker-1 memory usage at 82%"},
+    {"timestamp": "2026-11-22T18:55:00Z", "level": "WARN", "service": "worker", "message": "worker-1 memory usage at 94% (async task consumer growing)"},
+    {"timestamp": "2026-11-22T18:58:00Z", "level": "ERROR", "service": "worker", "message": "kernel: Killed process 28171 (python) total-vm:4120MB, memory cgroup out of memory"},
+    {"timestamp": "2026-11-22T18:58:30Z", "level": "ERROR", "service": "worker", "message": "container worker-1 killed, exit code 137 (OOMKilled)"},
+    {"timestamp": "2026-11-22T18:59:00Z", "level": "INFO", "service": "worker", "message": "worker-1 restarted by orchestrator; memory usage starts at 40%"}
+  ],
+  "metrics": [
+    {"name": "worker_memory_pct", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:45:00Z", "value": 68},
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 82},
+      {"timestamp": "2026-11-22T18:55:00Z", "value": 94},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 99}
+    ]},
+    {"name": "worker_restarts", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:40:00Z", "value": 0},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 1}
+    ]},
+    {"name": "worker_queue_depth", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:45:00Z", "value": 120},
+      {"timestamp": "2026-11-22T18:55:00Z", "value": 340},
+      {"timestamp": "2026-11-22T18:59:00Z", "value": 410}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-7005", "service": "worker", "version": "v3.2.0", "commit": "f1a2b3c", "status": "succeeded", "started_at": "2026-11-22T18:35:00Z", "finished_at": "2026-11-22T18:40:00Z", "author": "jordan"}
+  ]
+}

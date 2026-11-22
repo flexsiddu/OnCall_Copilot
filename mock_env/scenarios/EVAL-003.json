@@ -1,0 +1,35 @@
+{
+  "id": "EVAL-003",
+  "name": "Disk above 90% on a log volume",
+  "alert": {
+    "service": "log-shipper",
+    "message": "disk usage 91%",
+    "disk_usage_pct": 91
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:30:00Z", "level": "WARN", "service": "log-shipper", "message": "disk usage on /var/log reached 85%"},
+    {"timestamp": "2026-11-22T18:40:00Z", "level": "WARN", "service": "log-shipper", "message": "disk usage on /var/log reached 88%"},
+    {"timestamp": "2026-11-22T18:50:00Z", "level": "WARN", "service": "log-shipper", "message": "disk usage on /var/log reached 90%"},
+    {"timestamp": "2026-11-22T18:55:00Z", "level": "ERROR", "service": "log-shipper", "message": "logrotate failed: error: cannot stat /var/log/app/*.log"},
+    {"timestamp": "2026-11-22T18:56:00Z", "level": "ERROR", "service": "log-shipper", "message": "cron job 'logrotate' is not scheduled on this host"},
+    {"timestamp": "2026-11-22T18:58:00Z", "level": "ERROR", "service": "log-shipper", "message": "log volume nearly full; application log files are not being rotated"},
+    {"timestamp": "2026-11-22T19:00:00Z", "level": "CRITICAL", "service": "log-shipper", "message": "disk usage 91% on /var/log"}
+  ],
+  "metrics": [
+    {"name": "disk_usage_pct", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:30:00Z", "value": 85},
+      {"timestamp": "2026-11-22T18:40:00Z", "value": 88},
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 90},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 91}
+    ]},
+    {"name": "disk_free_gb", "unit": "GB", "samples": [
+      {"timestamp": "2026-11-22T18:30:00Z", "value": 150},
+      {"timestamp": "2026-11-22T18:40:00Z", "value": 120},
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 100},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 90}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-3100", "service": "log-shipper", "version": "v1.2.0", "commit": "4e8c111", "status": "succeeded", "started_at": "2026-11-15T08:00:00Z", "finished_at": "2026-11-15T08:03:00Z", "author": "sam"}
+  ]
+}

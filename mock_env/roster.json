@@ -1,0 +1,68 @@
+{
+  "default_on_call_lead": "Priya Nair",
+  "members": [
+    {
+      "name": "Alex Kim",
+      "role": "on-call engineer",
+      "skills": ["database"],
+      "available": true,
+      "on_call": true,
+      "email": "alex.kim@example.com",
+      "phone": "+1-555-0101"
+    },
+    {
+      "name": "Dana Patel",
+      "role": "on-call engineer",
+      "skills": ["database"],
+      "available": true,
+      "on_call": true,
+      "email": "dana.patel@example.com",
+      "phone": "+1-555-0102"
+    },
+    {
+      "name": "Jordan Lee",
+      "role": "on-call engineer",
+      "skills": ["backend", "release engineering"],
+      "available": true,
+      "on_call": true,
+      "email": "jordan.lee@example.com",
+      "phone": "+1-555-0103"
+    },
+    {
+      "name": "Sam Rivera",
+      "role": "on-call engineer",
+      "skills": ["infrastructure"],
+      "available": true,
+      "on_call": true,
+      "email": "sam.rivera@example.com",
+      "phone": "+1-555-0104"
+    },
+    {
+      "name": "Morgan Chen",
+      "role": "on-call engineer",
+      "skills": ["payments"],
+      "available": true,
+      "on_call": false,
+      "email": "morgan.chen@example.com",
+      "phone": "+1-555-0105"
+    },
+    {
+      "name": "Casey Brooks",
+      "role": "on-call engineer",
+      "skills": ["security"],
+      "available": true,
+      "on_call": false,
+      "email": "casey.brooks@example.com",
+      "phone": "+1-555-0106"
+    },
+    {
+      "name": "Priya Nair",
+      "role": "on-call lead",
+      "skills": ["backend", "database"],
+      "available": true,
+      "on_call": false,
+      "email": "priya.nair@example.com",
+      "phone": "+1-555-0107"
+    }
+  ]
+}

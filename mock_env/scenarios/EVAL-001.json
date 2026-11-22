@@ -1,0 +1,49 @@
+{
+  "id": "EVAL-001",
+  "name": "Database connection pool exhausted after a deploy",
+  "alert": {
+    "service": "api",
+    "message": "too many connections",
+    "db_connections_pct": 93
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:50:00Z", "level": "INFO", "service": "api", "message": "Deploy v1.4.2 finished successfully (commit 9f3c2a1)"},
+    {"timestamp": "2026-11-22T18:52:00Z", "level": "WARN", "service": "api", "message": "connection pool utilization at 61%"},
+    {"timestamp": "2026-11-22T18:54:00Z", "level": "WARN", "service": "api", "message": "connection pool utilization at 78%"},
+    {"timestamp": "2026-11-22T18:55:30Z", "level": "WARN", "service": "api", "message": "connection pool utilization at 86%"},
+    {"timestamp": "2026-11-22T18:56:00Z", "level": "ERROR", "service": "api", "message": "Connection pool exhausted: failed to acquire a connection from the pool (97/100 in use)"},
+    {"timestamp": "2026-11-22T18:57:00Z", "level": "ERROR", "service": "api", "message": "too many connections for role api_user"},
+    {"timestamp": "2026-11-22T18:57:45Z", "level": "ERROR", "service": "db", "message": "FATAL: remaining connection slots are reserved for non-replication superuser connections"},
+    {"timestamp": "2026-11-22T18:59:00Z", "level": "ERROR", "service": "api", "message": "request aborted: connection acquisition timeout after 5000ms (v1.4.2 checkout code path)"},
+    {"timestamp": "2026-11-22T18:59:30Z", "level": "WARN", "service": "api", "message": "connection leak suspected: v1.4.2 checkout handler did not return a pooled connection"}
+  ],
+  "metrics": [
+    {"name": "db_connections_pct", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 55},
+      {"timestamp": "2026-11-22T18:52:00Z", "value": 61},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 78},
+      {"timestamp": "2026-11-22T18:56:00Z", "value": 88},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 93},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 93}
+    ]},
+    {"name": "db_active_connections", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 55},
+      {"timestamp": "2026-11-22T18:52:00Z", "value": 61},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 78},
+      {"timestamp": "2026-11-22T18:56:00Z", "value": 88},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 93},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 93}
+    ]},
+    {"name": "api_error_rate", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 0.4},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 1.2},
+      {"timestamp": "2026-11-22T18:56:00Z", "value": 4.5},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 9.8},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 14.2}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-1042", "service": "api", "version": "v1.4.2", "commit": "9f3c2a1", "status": "succeeded", "started_at": "2026-11-22T18:45:00Z", "finished_at": "2026-11-22T18:50:00Z", "author": "jordan"},
+    {"id": "d-1041", "service": "api", "version": "v1.4.1", "commit": "7aa1f00", "status": "succeeded", "started_at": "2026-11-22T09:00:00Z", "finished_at": "2026-11-22T09:05:00Z", "author": "jordan"}
+  ]
+}

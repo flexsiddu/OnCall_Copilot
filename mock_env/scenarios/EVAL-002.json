@@ -1,0 +1,41 @@
+{
+  "id": "EVAL-002",
+  "name": "Error rate spikes after a release",
+  "alert": {
+    "service": "checkout",
+    "message": "HTTP 500 rate above 15%",
+    "http_500_rate_pct": 18
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:54:00Z", "level": "INFO", "service": "checkout", "message": "Deploy v2.9.0 finished successfully (commit c4d7b22)"},
+    {"timestamp": "2026-11-22T18:55:00Z", "level": "ERROR", "service": "checkout", "message": "GET /checkout/session -> 500: AttributeError 'NoneType' object has no attribute 'discount_code'"},
+    {"timestamp": "2026-11-22T18:56:00Z", "level": "ERROR", "service": "checkout", "message": "GET /checkout/session -> 500: AttributeError 'NoneType' object has no attribute 'discount_code' (v2.9.0 DiscountService)"},
+    {"timestamp": "2026-11-22T18:57:00Z", "level": "ERROR", "service": "checkout", "message": "unhandled exception in DiscountService.apply_discounts line 142"},
+    {"timestamp": "2026-11-22T18:58:00Z", "level": "ERROR", "service": "checkout", "message": "GET /checkout/session -> 500: AttributeError 'NoneType' object has no attribute 'discount_code'"},
+    {"timestamp": "2026-11-22T18:59:00Z", "level": "ERROR", "service": "checkout", "message": "traceback: discounts.py:142 apply_discounts -> self.discount.discount_code"},
+    {"timestamp": "2026-11-22T19:00:00Z", "level": "ERROR", "service": "checkout", "message": "500 error rate exceeded alert threshold (18%)"}
+  ],
+  "metrics": [
+    {"name": "http_500_rate_pct", "unit": "%", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 0.5},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 2.1},
+      {"timestamp": "2026-11-22T18:56:00Z", "value": 8.3},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 15.4},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 18.2}
+    ]},
+    {"name": "checkout_request_count", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 820},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 910},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 1050}
+    ]},
+    {"name": "checkout_error_count", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 17},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 140},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 191}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-2090", "service": "checkout", "version": "v2.9.0", "commit": "c4d7b22", "status": "succeeded", "started_at": "2026-11-22T18:49:00Z", "finished_at": "2026-11-22T18:54:00Z", "author": "jordan"},
+    {"id": "d-2089", "service": "checkout", "version": "v2.8.3", "commit": "12ab99d", "status": "succeeded", "started_at": "2026-11-22T12:00:00Z", "finished_at": "2026-11-22T12:04:00Z", "author": "jordan"}
+  ]
+}

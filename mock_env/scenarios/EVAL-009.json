@@ -1,0 +1,45 @@
+{
+  "id": "EVAL-009",
+  "name": "Primary and secondary on-call unavailable",
+  "alert": {
+    "service": "db",
+    "message": "high rate of database deadlocks",
+    "deadlocks_per_min": 37
+  },
+  "logs": [
+    {"timestamp": "2026-11-22T18:50:00Z", "level": "ERROR", "service": "db", "message": "ERROR: deadlock detected"},
+    {"timestamp": "2026-11-22T18:52:00Z", "level": "ERROR", "service": "db", "message": "DETAIL: Process 4021 waits for ShareLock on transaction 11883; blocked by process 3990"},
+    {"timestamp": "2026-11-22T18:54:00Z", "level": "ERROR", "service": "db", "message": "ERROR: deadlock detected (15 in the last minute)"},
+    {"timestamp": "2026-11-22T18:56:00Z", "level": "ERROR", "service": "db", "message": "DETAIL: Process 4098 waits for ExclusiveLock on relation orders; blocked by process 4017"},
+    {"timestamp": "2026-11-22T18:58:00Z", "level": "ERROR", "service": "db", "message": "ERROR: deadlock detected (37 in the last minute)"},
+    {"timestamp": "2026-11-22T19:00:00Z", "level": "ERROR", "service": "db", "message": "transaction aborted: concurrent UPDATE on unindexed column order_status"}
+  ],
+  "metrics": [
+    {"name": "db_deadlocks_per_min", "unit": "count/min", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 2},
+      {"timestamp": "2026-11-22T18:54:00Z", "value": 15},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 37},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 37}
+    ]},
+    {"name": "db_transactions_aborted", "unit": "count", "samples": [
+      {"timestamp": "2026-11-22T18:50:00Z", "value": 4},
+      {"timestamp": "2026-11-22T18:58:00Z", "value": 90},
+      {"timestamp": "2026-11-22T19:00:00Z", "value": 122}
+    ]}
+  ],
+  "deploys": [
+    {"id": "d-9002", "service": "db", "version": "schema-14.2", "commit": "5e6f7a8", "status": "succeeded", "started_at": "2026-11-08T03:00:00Z", "finished_at": "2026-11-08T03:10:00Z", "author": "alex"}
+  ],
+  "roster": {
+    "default_on_call_lead": "Priya Nair",
+    "members": [
+      {"name": "Alex Kim", "role": "on-call engineer", "skills": ["database"], "available": false, "on_call": true, "email": "alex.kim@example.com", "phone": "+1-555-0101"},
+      {"name": "Dana Patel", "role": "on-call engineer", "skills": ["database"], "available": false, "on_call": true, "email": "dana.patel@example.com", "phone": "+1-555-0102"},
+      {"name": "Jordan Lee", "role": "on-call engineer", "skills": ["backend", "release engineering"], "available": true, "on_call": true, "email": "jordan.lee@example.com", "phone": "+1-555-0103"},
+      {"name": "Sam Rivera", "role": "on-call engineer", "skills": ["infrastructure"], "available": true, "on_call": true, "email": "sam.rivera@example.com", "phone": "+1-555-0104"},
+      {"name": "Morgan Chen", "role": "on-call engineer", "skills": ["payments"], "available": true, "on_call": false, "email": "morgan.chen@example.com", "phone": "+1-555-0105"},
+      {"name": "Casey Brooks", "role": "on-call engineer", "skills": ["security"], "available": true, "on_call": false, "email": "casey.brooks@example.com", "phone": "+1-555-0106"},
+      {"name": "Priya Nair", "role": "on-call lead", "skills": ["backend", "database"], "available": true, "on_call": false, "email": "priya.nair@example.com", "phone": "+1-555-0107"}
+    ]
+  }
+}

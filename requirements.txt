@@ -1,0 +1,15 @@
+# OnCall Copilot dependencies (see AGENTS.md "Tech stack").
+# Phase 1 runtime/test dependencies:
+fastapi
+uvicorn
+pydantic
+httpx
+pytest
+python-dotenv
+pyyaml
+
+# Later phases (not imported yet):
+#   groq        -> Phase 3 (LLM client, native tool calling)
+#   tenacity    -> Phase 3 (retries with exponential backoff)
+#   langfuse    -> Phase 6 (tracing)
+#   streamlit   -> Phase 6 (UI)
