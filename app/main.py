@@ -8,9 +8,12 @@ phases add POST /alerts, tickets, approvals and the pipeline. Run with:
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+from typing import Any
+
+from fastapi import FastAPI, Query
 
 from . import mock_env
+from .pipeline import Pipeline
 
 
 def create_app(env: mock_env.MockEnv | None = None) -> FastAPI:
@@ -32,6 +35,13 @@ def create_app(env: mock_env.MockEnv | None = None) -> FastAPI:
             "scenarios": len(env.scenarios),
             "roster_members": len(env.roster.get("members", [])),
         }
+
+    pipeline = Pipeline(env=env)
+
+    @app.post("/alerts", tags=["triage"])
+    def post_alert(alert: dict[str, Any], scenario_id: str | None = Query(default=None)):
+        """Run the triage pipeline for an alert and return the ticket + trace_id."""
+        return pipeline.run(alert, scenario_id=scenario_id)
 
     return app
 

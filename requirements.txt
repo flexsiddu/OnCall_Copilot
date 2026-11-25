@@ -8,8 +8,10 @@ pytest
 python-dotenv
 pyyaml
 
+# Phase 3 dependencies:
+openai
+tenacity
+
 # Later phases (not imported yet):
-#   openai   -> Phase 3 (Nvidia NIM client, OpenAI-compatible API)
-#   tenacity -> Phase 3 (retries with exponential backoff)
 #   langfuse -> Phase 6 (tracing)
 #   streamlit -> Phase 6 (UI)
