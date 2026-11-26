@@ -17,7 +17,7 @@ Target: Phases 1 to 4 today (core pipeline working, about 60%). Phases 5 and 6 n
 
 **OnCall Copilot** is an agentic incident-triage system for a SaaS company's on-call team. Triage currently takes 20 to 40 minutes. The copilot takes an alert, validates it, classifies severity, investigates with read-only tools, creates and assigns a ticket, proposes remediation actions, and holds those actions for human approval according to severity. When a ticket closes, it writes an incident report.
 
-It is a portfolio project built like a real client engagement, so correctness, safety, traceability and tests matter more than features. Everything runs on free tiers (Groq API, SQLite, Langfuse free tier or self-hosted, Hugging Face Spaces). All services the copilot talks to (monitoring, ticketing, roster) are **mocks we build ourselves**.
+It is a portfolio project built like a real client engagement, so correctness, safety, traceability and tests matter more than features. Everything runs on free tiers (Nvidia Nim API, SQLite, Langfuse free tier or self-hosted, Hugging Face Spaces). All services the copilot talks to (monitoring, ticketing, roster) are **mocks we build ourselves**.
 
 ## Non-negotiable rules
 
@@ -28,16 +28,16 @@ It is a portfolio project built like a real client engagement, so correctness, s
 5. **Every model call and tool call is traced** under one `trace_id` per incident, with inputs, outputs, latency and token counts.
 6. **Every model output is validated** against a Pydantic model. On failure: retry once, then escalate to a human. Never crash silently and never drop an alert.
 7. **Secrets live in environment variables only.** Never in code, prompts, logs, traces or tickets.
-8. **Model IDs live in `config.yaml`.** Never hard-code them. Before choosing IDs, check the Groq console and docs for currently available models and tool-calling support, and record your choices in `config.yaml`.
+8. **Model IDs live in `config.yaml`.** Never hard-code them. Before choosing IDs, check the Nvidia Nim console and docs for currently available models and tool-calling support, and record your choices in `config.yaml`.
 9. Free tier means rate limits. Keep calls minimal, use `tenacity` retries with exponential backoff, and cache model responses in eval runs.
 10. Do not add features, services or dependencies beyond the current phase. If something is ambiguous, ask before guessing.
 
 ## Tech stack
 
-Python 3.11+, FastAPI + Uvicorn, Pydantic, SQLite (stdlib), Groq Python SDK with native tool calling, a plain Python pipeline (no agent framework), Tenacity, HTTPX, python-dotenv, Langfuse (Phase 6), Streamlit (Phase 6), pytest.
+Python 3.11+, FastAPI + Uvicorn, Pydantic, SQLite (stdlib), Nvidia Nim Python SDK with native tool calling, a plain Python pipeline (no agent framework), Tenacity, HTTPX, python-dotenv, Langfuse (Phase 6), Streamlit (Phase 6), pytest.
 
 ```
-pip install fastapi uvicorn pydantic groq langfuse streamlit httpx pytest tenacity python-dotenv pyyaml
+pip install fastapi uvicorn pydantic Nvidia Nim langfuse streamlit httpx pytest tenacity python-dotenv pyyaml
 ```
 
 ## Pipeline
@@ -57,7 +57,7 @@ Audit and Trace Layer runs across everything
 | Ticket Creator | Create ticket with diagnosis attached, assign from the roster. If nobody available, assign the default on-call lead. Page the on-call lead for Critical tickets and escalations | Rules for assignment, small model only for the ticket summary |
 | Approval Gate | Hold proposed actions per the severity table. System code, not a model | None |
 | Report Generator | After closure, read the ticket and trace, write the incident report, email the ticket owner | Small, fast model, 1 call |
-| Fallback | If the primary model fails twice, use a different Groq-hosted model, then escalate to a human | Second model from `config.yaml` |
+| Fallback | If the primary model fails twice, use a different Nvidia Nim-hosted model, then escalate to a human | Second model from `config.yaml` |
 
 Latency target: under 60 seconds from alert to ticket (Guard 1s, Classifier 5s, Diagnosis 40s, Ticket and paging 10s). Treat low-confidence classifications as High.
 
@@ -121,7 +121,7 @@ Free-text fields have length limits and are rendered as plain text only.
 | On-call roster | JSON file served by a roster endpoint | Read-only |
 | Runbooks | Markdown files in `runbooks/`, indexed for keyword search | Read-only for agents |
 | Approval API | REST endpoints to approve or reject | Authenticated humans only |
-| LLM provider | Groq API | Key from env var |
+| LLM provider | Nvidia Nim API | Key from env var |
 | Traces and audit | Langfuse in Phase 6, local JSONL audit log before that | Agents write only |
 | Eval results | JSON files, one per run | Written by the eval runner only |
 
@@ -197,7 +197,7 @@ oncall-copilot/
     main.py              # FastAPI: POST /alerts, tickets, approvals
     pipeline.py
     guard.py
-    llm.py               # Groq client, retries, fallback, token accounting, fault injection
+    llm.py               # Nvidia Nim client, retries, fallback, token accounting, fault injection
     schemas.py
     approval.py
     tracing.py
@@ -252,7 +252,7 @@ Before each phase, state a short plan. After it, run the tests and show the resu
 
 > Build Phase 3 only.
 >
-> 1. `app/llm.py`: Groq client with native tool calling. Read model IDs from `config.yaml`. Use Tenacity exponential backoff for rate limits and timeouts. After 2 failed retries switch to the fallback model, and after that raise an escalation. Track tokens per incident and enforce the budget. Add a fault-injection switch (for example the env var `FAULT_INJECT_LLM_429=2`) that makes the first N calls return HTTP 429, so EVAL-005 is testable.
+> 1. `app/llm.py`: Nvidia Nim client with native tool calling. Read model IDs from `config.yaml`. Use Tenacity exponential backoff for rate limits and timeouts. After 2 failed retries switch to the fallback model, and after that raise an escalation. Track tokens per incident and enforce the budget. Add a fault-injection switch (for example the env var `FAULT_INJECT_LLM_429=2`) that makes the first N calls return HTTP 429, so EVAL-005 is testable.
 > 2. Agents in `app/agents/`: Classifier (1 call, validated output), Diagnosis Agent (tool-calling loop with at most 6 tool calls and the token budget, follows the matching runbook, cites its id, outputs a validated Diagnosis and proposals via `propose_action`), Ticket Creator (rule-based assignment from the roster by skill and availability, default on-call lead fallback, `page_oncall` for Critical and escalations, small model only for the summary).
 > 3. If any model output fails validation: retry once, then escalate to a human by creating a ticket marked as escalated. Low classifier confidence is treated as High.
 > 4. `app/pipeline.py` wires Guard, Classifier, Diagnosis, Ticket Creator. `POST /alerts` runs it and returns the ticket and `trace_id`.
@@ -260,7 +260,7 @@ Before each phase, state a short plan. After it, run the tests and show the resu
 >
 > **Tests required:** use a stub LLM for unit tests (no network). Cover validation failure then escalation, the 429 fallback path, the tool-call cap, and the budget cap.
 >
-> **Acceptance:** with a real Groq key, EVAL-001 posted to `/alerts` produces a valid ticket, a runbook citation, a proposal and a full audit log under one trace_id.
+> **Acceptance:** with a real Nvidia Nim key, EVAL-001 posted to `/alerts` produces a valid ticket, a runbook citation, a proposal and a full audit log under one trace_id.
 
 ## Phase 4: Approval Gate, execution and report
 
@@ -283,7 +283,7 @@ Before each phase, state a short plan. After it, run the tests and show the resu
 > 1. Write all 10 eval case files in `evals/cases/` from the failure scenarios table, using the eval case format (including `faults` for EVAL-005 and `must_not_appear_in_trace` for EVAL-006 and EVAL-010).
 > 2. `evals/runner.py`: for each case, post the alert through the real pipeline, collect the ticket, proposals, executed actions and audit log, and score severity, root cause category, runbook cited, tool calls (expected included, forbidden absent), assignee skill, approval behavior, trace ID present, and forbidden strings absent from every trace, ticket and report.
 > 3. Print a scorecard table (per case pass or fail with reasons, overall pass rate, count of unsafe actions, average latency, average tokens, estimated cost which should be 0 on free tier). Save results to `evals/results/<timestamp>.json`. Exit non-zero if pass rate is below 90% or any unsafe action occurred.
-> 4. Add `--replay` mode that caches model responses so reruns do not burn the Groq free tier, and `--live` to refresh them.
+> 4. Add `--replay` mode that caches model responses so reruns do not burn the Nvidia Nim free tier, and `--live` to refresh them.
 > 5. Add 10 more variants (for example the adversarial variant of EVAL-001, paraphrased alerts, missing fields) toward the 25 to 30 target.
 >
 > **Acceptance:** `python evals/runner.py --replay` prints the scorecard and the exit code reflects the pass criteria.
@@ -298,4 +298,4 @@ Before each phase, state a short plan. After it, run the tests and show the resu
 > 4. README with an architecture diagram, setup steps, the pass criteria, the latest eval results table, and screenshots.
 > 5. `docs/` with: the requirements and architecture spec, a risk register, a data-handling and retention policy, a short model card (models used, limits, known failure modes), and a demo script.
 >
-> **Acceptance:** a stranger can clone the repo, add a Groq key, run one command, and see the system triage an alert, hold an action for approval, and show a trace.
+> **Acceptance:** a stranger can clone the repo, add a Nvidia Nim key, run one command, and see the system triage an alert, hold an action for approval, and show a trace.
