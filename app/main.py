@@ -1,7 +1,8 @@
 """OnCall Copilot FastAPI application.
 
-Phase 1 wires up the mock environment (monitoring, roster, ticketing). Later
-phases add POST /alerts, tickets, approvals and the pipeline. Run with:
+Wires the mock environment (monitoring, roster, ticketing), the triage
+pipeline, the Approval Gate (human approve/reject endpoints) and the Report
+Generator. Run with:
 
     uvicorn app.main:app --reload
 """
@@ -10,23 +11,111 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel
 
 from . import mock_env
+from .approval import ApprovalGate, ApprovalStore, ProposalStatus, SystemClock
+from .agents.report_generator import AI_LABEL, ReportGeneratorAgent
 from .pipeline import Pipeline
+from .schemas import Severity, TicketCreate, TicketStatus
+from .tools.actions import execute_action
 
 
-def create_app(env: mock_env.MockEnv | None = None) -> FastAPI:
-    """Build the FastAPI app, seeding the mock environment from files."""
+class ApproveRequest(BaseModel):
+    approver: str = "human"
+
+
+class RejectRequest(BaseModel):
+    approver: str = "human"
+
+
+def _load_approval_timeouts() -> tuple[int, int]:
+    """Read the configurable approval durations from config.yaml."""
+    import yaml
+    from pathlib import Path
+
+    config_path = Path(__file__).resolve().parent.parent / "config.yaml"
+    with open(config_path, "r", encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh) or {}
+    timeouts = cfg.get("timeouts", {})
+    return (
+        int(timeouts.get("approval_escalation_seconds", 600)),
+        int(timeouts.get("approval_unattended_seconds", 600)),
+    )
+
+
+def create_app(
+    env: mock_env.MockEnv | None = None,
+    *,
+    pipeline: Pipeline | None = None,
+    report_generator: Any = None,
+    approval_store: ApprovalStore | None = None,
+    approval_gate: ApprovalGate | None = None,
+) -> FastAPI:
+    """Build the FastAPI app, seeding the mock environment from files.
+
+    Components can be injected for testing (e.g. a pipeline whose tools are
+    stubbed so no network is required).
+    """
     if env is None:
         env = mock_env.MockEnv()
 
     app = FastAPI(
         title="OnCall Copilot",
-        description="Agentic incident-triage system. Phase 1: mock environment.",
-        version="0.1.0",
+        description="Agentic incident-triage system.",
+        version="0.2.0",
     )
     app.include_router(mock_env.build_router(env))
+
+    # ------------------------------------------------------------------ #
+    # Pipeline
+    # ------------------------------------------------------------------ #
+
+    if pipeline is None:
+        pipeline = Pipeline(env=env)
+
+    # Report Generator: runs when a ticket is closed (triggered via
+    # POST /reports/{ticket_id}).
+    if report_generator is None:
+        report_generator = ReportGeneratorAgent(pipeline.llm, registry=pipeline.registry)
+
+    # Approval Gate: system code. Shares the pipeline's env for execution and
+    # paging; a store can be injected so tests inspect proposals/audit.
+    if approval_store is None:
+        approval_store = ApprovalStore(db_path=":memory:")
+
+    if approval_gate is None:
+        escalation_seconds, unattended_seconds = _load_approval_timeouts()
+
+        def page_lead(target: str, reason: str) -> dict[str, Any]:
+            """Page the on-call lead by creating a paging ticket in the mock env."""
+            return env.tickets.create_ticket(
+                TicketCreate(
+                    title=f"PAGE: {target} - {reason}",
+                    severity=Severity.CRITICAL,
+                    assignee=target,
+                    trace_id="",
+                    status=TicketStatus.OPEN,
+                )
+            )
+
+        approval_gate = ApprovalGate(
+            store=approval_store,
+            clock=SystemClock(),
+            default_lead=env.roster.get("default_on_call_lead", "on-call lead"),
+            execute_fn=lambda action_type, target, runbook_id=None: execute_action(
+                action_type=action_type,
+                target=target,
+                runbook_id=runbook_id,
+                env=env,
+            ),
+            page_fn=page_lead,
+            escalation_seconds=escalation_seconds,
+            unattended_seconds=unattended_seconds,
+        )
+
+    gate = approval_gate
 
     @app.get("/health", tags=["system"])
     def health() -> dict[str, object]:
@@ -36,12 +125,112 @@ def create_app(env: mock_env.MockEnv | None = None) -> FastAPI:
             "roster_members": len(env.roster.get("members", [])),
         }
 
-    pipeline = Pipeline(env=env)
-
     @app.post("/alerts", tags=["triage"])
     def post_alert(alert: dict[str, Any], scenario_id: str | None = Query(default=None)):
         """Run the triage pipeline for an alert and return the ticket + trace_id."""
         return pipeline.run(alert, scenario_id=scenario_id)
+
+    # ------------------------------------------------------------------ #
+    # Approval Gate (human-only endpoints, simple API key).
+    # Agents have no route to these: no tool is registered for them and they
+    # require the approval API key.
+    # ------------------------------------------------------------------ #
+
+    def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+        if x_api_key is None or x_api_key != gate.api_key:
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing approval API key"
+            )
+
+    @app.get("/approvals/{proposal_id}", tags=["approvals"])
+    def get_proposal(proposal_id: str) -> dict[str, Any]:
+        proposal = gate.store.get_proposal(proposal_id)
+        if proposal is None:
+            raise HTTPException(status_code=404, detail=f"Proposal not found: {proposal_id}")
+        return proposal.model_dump(mode="json")
+
+    @app.get("/approvals", tags=["approvals"])
+    def list_proposals(
+        ticket_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ) -> list[dict[str, Any]]:
+        proposal_status = ProposalStatus(status) if status else None
+        return [
+            p.model_dump(mode="json")
+            for p in gate.store.list_proposals(ticket_id=ticket_id, status=proposal_status)
+        ]
+
+    @app.get("/approvals/audit", tags=["approvals"])
+    def list_audit(proposal_id: str | None = Query(default=None)):
+        return [
+            r.model_dump(mode="json")
+            for r in gate.store.list_audit(proposal_id=proposal_id)
+        ]
+
+    @app.post("/approvals/{proposal_id}/approve", tags=["approvals"])
+    def approve_proposal(
+        proposal_id: str,
+        request: ApproveRequest = ApproveRequest(),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Approve a pending proposal and execute it (humans only)."""
+        _require_api_key(x_api_key)
+        try:
+            proposal = gate.approve(proposal_id, approver=request.approver, api_key=x_api_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return proposal.model_dump(mode="json")
+
+    @app.post("/approvals/{proposal_id}/reject", tags=["approvals"])
+    def reject_proposal(
+        proposal_id: str,
+        request: RejectRequest = RejectRequest(),
+        x_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Reject a pending proposal without executing it (humans only)."""
+        _require_api_key(x_api_key)
+        try:
+            proposal = gate.reject(proposal_id, approver=request.approver, api_key=x_api_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return proposal.model_dump(mode="json")
+
+    @app.post("/approvals/check-timeouts", tags=["approvals"])
+    def check_timeouts(x_api_key: str | None = Header(default=None)):
+        """Manually trigger timeout evaluation (humans only)."""
+        _require_api_key(x_api_key)
+        changed = gate.check_timeouts()
+        return {
+            "changed": [p.model_dump(mode="json") for p in changed],
+            "count": len(changed),
+        }
+
+    # ------------------------------------------------------------------ #
+    # Report Generator (triggered when a ticket closes).
+    # ------------------------------------------------------------------ #
+
+    @app.post("/reports/{ticket_id}", tags=["reports"])
+    def generate_report(
+        ticket_id: str, trace_id: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        """Build and send an incident report for a closed ticket."""
+        try:
+            report, send_result = report_generator.run(
+                trace_id=trace_id or "", ticket_id=ticket_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:  # noqa: BLE001 -- never drop the report silently
+            raise HTTPException(
+                status_code=500, detail=f"report generation failed: {exc}"
+            )
+        report_dict = report.model_dump(mode="json")
+        report_dict["ai_generated"] = True
+        report_dict["label"] = AI_LABEL
+        return {
+            "report": report_dict,
+            "send": send_result,
+        }
 
     return app
 

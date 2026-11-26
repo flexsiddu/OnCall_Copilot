@@ -78,6 +78,12 @@ class ToolRegistry:
         Raises ``KeyError`` if the tool is unknown and ``PermissionError`` if
         *agent* is not the registered agent (or the tool has no registered
         agent, as with ``execute_action``).
+
+        *trace_id* is the audit trace id. Tool functions whose own input is
+        also named ``trace_id`` (e.g. ``get_trace``) are invoked by the agent
+        without passing ``trace_id`` as a tool input; the agent filters the
+        returned records itself to avoid a keyword collision with this
+        parameter.
         """
         entry = self._entries.get(name)
         if entry is None:

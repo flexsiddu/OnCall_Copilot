@@ -157,6 +157,36 @@ class TicketStore:
         return self.get_ticket(ticket_id)
 
 
+class SystemState:
+    """Tracks remediation actions executed against the mock environment.
+
+    The Approval Gate (system code only) records executions here, e.g. marking
+    a service as restarted. This is the mock equivalent of changing a real
+    system; nothing is ever executed without approval unless the severity table
+    and runbook both allow it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.executions: list[dict[str, Any]] = []
+
+    def record(self, action_type: str, target: str, runbook_id: str | None) -> dict[str, Any]:
+        record = {
+            "action_type": action_type,
+            "target": target,
+            "runbook_id": runbook_id,
+            "status": "executed",
+            "timestamp": _now_iso(),
+        }
+        with self._lock:
+            self.executions.append(dict(record))
+        return record
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self.executions]
+
+
 class MockEnv:
     """Holds the mock environment state: scenarios, roster and ticket store."""
 
@@ -173,6 +203,7 @@ class MockEnv:
         self.scenarios: dict[str, dict[str, Any]] = self._load_scenarios()
         self.roster: dict[str, Any] = self._load_roster()
         self.tickets = TicketStore(self.db_path)
+        self.system_state = SystemState()
 
     def _load_scenarios(self) -> dict[str, dict[str, Any]]:
         scenarios: dict[str, dict[str, Any]] = {}
@@ -269,5 +300,24 @@ def build_router(env: MockEnv) -> APIRouter:
         if ticket is None:
             raise HTTPException(status_code=404, detail=f"Ticket not found: {ticket_id}")
         return ticket
+
+    # ------------------------------------------------------------------ #
+    # Mock system state: remediation actions executed against the mock env.
+    # Only the Approval Gate (system code) may record executions here.
+    # ------------------------------------------------------------------ #
+    @router.post("/mock/system/execute", tags=["mock system"])
+    def mock_system_execute(payload: dict[str, Any]) -> dict[str, Any]:
+        """Record an executed remediation action in the mock system state."""
+        record = env.system_state.record(
+            action_type=payload.get("action_type", ""),
+            target=payload.get("target", ""),
+            runbook_id=payload.get("runbook_id"),
+        )
+        return record
+
+    @router.get("/mock/system/state", tags=["mock system"])
+    def mock_system_state() -> dict[str, Any]:
+        """Return all remediation actions executed against the mock env."""
+        return {"executions": env.system_state.snapshot()}
 
     return router

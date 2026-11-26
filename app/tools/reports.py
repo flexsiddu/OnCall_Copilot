@@ -39,10 +39,13 @@ def send_report(
 
 
 def get_trace(
-    trace_id: str,
+    trace_id: str | None = None,
     audit_log_path: str | Path = AUDIT_LOG_PATH,
 ) -> list[dict[str, Any]]:
-    """Read all audit-log entries for *trace_id* (read-only)."""
+    """Read audit-log entries for *trace_id* (read-only).
+
+    When *trace_id* is empty or ``None``, all records are returned.
+    """
     path = Path(audit_log_path)
     if not path.exists():
         return []
@@ -53,6 +56,6 @@ def get_trace(
             if not line:
                 continue
             record = json.loads(line)
-            if record.get("trace_id") == trace_id:
+            if not trace_id or record.get("trace_id") == trace_id:
                 records.append(record)
     return records

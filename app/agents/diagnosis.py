@@ -273,6 +273,7 @@ class DiagnosisAgent:
         for p in proposals:
             merged.append(p)
         data["proposed_actions"] = merged
+        print("DEBUG diagnosis merged proposed_actions:", merged, "proposals:", proposals)
 
         try:
             diagnosis = Diagnosis.model_validate(data)

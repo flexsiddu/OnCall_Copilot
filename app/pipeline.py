@@ -11,8 +11,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from .guard import inspect
 from . import mock_env as _mock_env
+from .approval import ApprovalGate, ApprovalStore, SystemClock
+from .guard import inspect
 from .llm import LLMClient
 from .agents import AgentEscalation
 from .agents.classifier import ClassifierAgent
@@ -21,10 +22,16 @@ from .agents.ticket_creator import TicketCreatorAgent
 from .schemas import Diagnosis, Severity, Ticket, TicketStatus
 from .tools import DIAGNOSIS_AGENT, TICKET_CREATOR, build_default_registry
 from .tools.audit import AuditLogger
+from .tools.actions import execute_action
 
 
 class Pipeline:
-    """End-to-end incident-triage pipeline."""
+    """End-to-end incident-triage pipeline.
+
+    The pipeline hands every proposed action to the Approval Gate, which
+    decides whether it runs automatically (severity allows it and the runbook
+    lists it as safe) or is held pending for a human.
+    """
 
     def __init__(self, env=None, llm: LLMClient | None = None) -> None:
         # Lazy import to avoid a hard dependency on the mock env at import time.
@@ -39,6 +46,53 @@ class Pipeline:
             self.llm, registry=self.registry,
             default_lead=self.env.roster.get("default_on_call_lead"),
         )
+
+        # Approval Gate: system code. It owns execution and human approval.
+        self.approval_store = ApprovalStore(db_path=":memory:")
+        self.approval_gate = ApprovalGate(
+            store=self.approval_store,
+            clock=SystemClock(),
+            default_lead=self.env.roster.get("default_on_call_lead", "on-call lead"),
+            execute_fn=lambda action_type, target, runbook_id=None: execute_action(
+                action_type=action_type,
+                target=target,
+                runbook_id=runbook_id,
+                env=self.env,
+            ),
+            page_fn=self._page_lead,
+            escalation_seconds=600,
+            unattended_seconds=600,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Helpers
+    # ------------------------------------------------------------------ #
+
+    def _page_lead(self, target: str, reason: str) -> dict[str, Any]:
+        """Page the on-call lead by creating a paging ticket in the mock env."""
+        return self.env.tickets.create_ticket(
+            TicketCreate(
+                title=f"PAGE: {target} - {reason}",
+                severity=Severity.CRITICAL,
+                assignee=target,
+                trace_id="",
+                status=TicketStatus.OPEN,
+            )
+        )
+
+    def _runbook_content(self, runbook_id: str) -> str:
+        """Read a runbook file directly (system code; agents use the search
+        tool, but the gate needs the raw content to judge safe actions)."""
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent / "runbooks" / f"{runbook_id}.md"
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        return ""
+
+    # ------------------------------------------------------------------ #
+    # Scenario resolution
+    # ------------------------------------------------------------------ #
 
     # ------------------------------------------------------------------ #
     # Scenario resolution
@@ -177,4 +231,31 @@ class Pipeline:
                 classification=classification,
             )
 
-        return {"ticket": ticket.model_dump(mode="json"), "trace_id": trace_id}
+        # 5. Approval Gate: decide on each proposed action. Auto-execution
+        # runs immediately when severity + runbook both allow it; otherwise the
+        # proposal is held pending for a human.
+        proposal_outcomes = []
+        for proposal in diagnosis.proposed_actions:
+            action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+            target = getattr(proposal, "target", None) or proposal.get("target")
+            runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+            risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+            if not action_type or not target:
+                continue
+            decided = self.approval_gate.evaluate(
+                trace_id=trace_id,
+                ticket_id=ticket.ticket_id,
+                action_type=action_type,
+                target=target,
+                runbook_id=runbook_id or diagnosis.runbook_id,
+                runbook_content=self._runbook_content(diagnosis.runbook_id),
+                risk_note=risk_note,
+                severity=classification.severity,
+            )
+            proposal_outcomes.append(decided.model_dump(mode="json"))
+
+        return {
+            "ticket": ticket.model_dump(mode="json"),
+            "trace_id": trace_id,
+            "proposals": proposal_outcomes,
+        }

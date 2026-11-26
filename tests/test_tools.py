@@ -322,6 +322,10 @@ def test_propose_action_returns_proposal():
 
 
 def test_execute_action_direct_call_works():
-    """execute_action can be called directly (Approval Gate only)."""
-    result = execute_action(action_type="restart_instance", target="api-1")
+    """execute_action can be called directly (Approval Gate only) and records
+    against the mock environment state."""
+    client = _mock_client({"/mock/system/execute": (200, {"status": "executed"})})
+    result = execute_action(
+        action_type="restart_instance", target="api-1", client=client
+    )
     assert result["status"] == "executed"
