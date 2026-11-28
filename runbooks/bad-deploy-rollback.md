@@ -8,6 +8,7 @@ Checks:
 Likely causes:
 - Faulty release (null reference, missing migration, bad configuration).
 - Incompatible dependency deployed without a staged rollout.
-Safe actions (may run automatically if severity allows): None. Rollback is never a safe action.
+Safe actions (may run automatically if severity allows):
+None
 Needs approval: Rollback of the faulty release, scaling, any configuration change.
 Escalate to: On-call lead immediately (Critical); page the lead.

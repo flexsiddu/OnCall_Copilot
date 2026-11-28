@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from .. import llm as llm_module
 from ..agents import AgentEscalation
 from ..llm import LLMClient, LLMCall
-from ..schemas import ActionProposal, Diagnosis
+from ..schemas import ActionProposal, ActionType, Diagnosis
 from ..tools import DIAGNOSIS_AGENT, build_default_registry
 from ..tools.audit import AuditLogger
 
@@ -207,7 +207,15 @@ class DiagnosisAgent:
         tool_call_count = 0
         final_content: str | None = None
 
+        # Check token budget before each call, pass remaining as max_tokens
         while tool_call_count < self.max_tool_calls:
+            # Check token budget before making the call
+            remaining_budget = self.llm.budget - self.llm.tokens_used(trace_id)
+            if remaining_budget <= 0:
+                break
+            # Pass remaining budget as max_tokens (capped at reasonable value)
+            call_max_tokens = min(600, remaining_budget)
+
             try:
                 call = self.llm.chat(
                     trace_id=trace_id,
@@ -215,7 +223,7 @@ class DiagnosisAgent:
                     tools=_DIAGNOSIS_TOOLS,
                     model=model,
                     temperature=0.0,
-                    max_tokens=600,
+                    max_tokens=call_max_tokens,
                 )
             except llm_module.TokenBudgetExceeded:
                 break  # stop investigating; use whatever evidence we have
@@ -227,6 +235,7 @@ class DiagnosisAgent:
                 break
 
             for tc in call.tool_calls:
+                # Stop BEFORE the (cap+1)th call - check at loop entry
                 if tool_call_count >= self.max_tool_calls:
                     break
                 name = tc["name"]
@@ -242,7 +251,19 @@ class DiagnosisAgent:
                         trace_id, DIAGNOSIS_AGENT, name, **args
                     )
                     if name == "propose_action":
-                        proposals.append(result)
+                        # Validate action_type against ActionType enum
+                        try:
+                            action_type = ActionType(args.get("action_type", ""))
+                            proposals.append({
+                                "action_type": action_type.value,
+                                "target": args.get("target", ""),
+                                "runbook_id": args.get("runbook_id", ""),
+                                "risk_note": args.get("risk_note", ""),
+                                "status": "pending",
+                            })
+                        except ValueError:
+                            # Unknown action type - reject
+                            pass
                 except Exception as exc:  # noqa: BLE001
                     result = {"error": str(exc)}
                 messages.append(
@@ -271,9 +292,14 @@ class DiagnosisAgent:
         tool_proposals = data.pop("proposed_actions", None) or []
         merged = list(tool_proposals)
         for p in proposals:
-            merged.append(p)
+            # Validate action_type in merged proposals
+            try:
+                ActionType(p.get("action_type", ""))
+                merged.append(p)
+            except ValueError:
+                # Skip unknown action types
+                pass
         data["proposed_actions"] = merged
-        print("DEBUG diagnosis merged proposed_actions:", merged, "proposals:", proposals)
 
         try:
             diagnosis = Diagnosis.model_validate(data)

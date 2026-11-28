@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,20 @@ def load_scenarios() -> list[dict[str, Any]]:
 
 
 @pytest.fixture()
-def client():
+def approver_keys():
+    """Set up test approver keys in environment."""
+    # Set environment variables for test approver keys
+    os.environ["APPROVER_KEY_ALEX"] = "alex-test-key-123:engineer"
+    os.environ["APPROVER_KEY_PRIYA"] = "priya-test-key-456:lead"
+    os.environ["APPROVER_KEY_DANA"] = "dana-test-key-789:engineer"
+    yield
+    # Clean up
+    for key in ["APPROVER_KEY_ALEX", "APPROVER_KEY_PRIYA", "APPROVER_KEY_DANA"]:
+        os.environ.pop(key, None)
+
+
+@pytest.fixture()
+def client(approver_keys):
     """A fresh FastAPI TestClient backed by an isolated mock environment."""
     from app.main import create_app
 

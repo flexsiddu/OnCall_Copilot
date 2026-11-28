@@ -8,6 +8,7 @@ Likely causes:
 - Memory leak in the async task consumer.
 - A burst of large tasks exceeding the container memory limit.
 - Insufficient memory limit for the current workload.
-Safe actions (may run automatically if severity allows): Restart a single worker instance.
+Safe actions (may run automatically if severity allows):
+restart_instance
 Needs approval: Resizing the worker pool, changing memory limits, code changes to fix the leak.
 Escalate to: Backend on-call engineer.

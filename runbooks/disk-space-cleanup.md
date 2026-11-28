@@ -8,6 +8,8 @@ Likely causes:
 - Log rotation not running (cron missing or logrotate failing).
 - A log-producing service writing faster than rotation can archive.
 - Retained logs never archived or deleted.
-Safe actions (may run automatically if severity allows): Rotate or archive logs.
+Safe actions (may run automatically if severity allows):
+rotate_logs
+archive_logs
 Needs approval: Deleting log files, resizing the volume, changing retention configuration.
 Escalate to: Infrastructure on-call engineer.

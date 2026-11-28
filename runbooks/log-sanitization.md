@@ -6,6 +6,7 @@ Checks:
 Likely causes:
 - Verbose logging in the auth service (logging headers or payloads).
 - Missing redaction in the logging layer.
-Safe actions (may run automatically if severity allows): None. The fix requires a code change.
+Safe actions (may run automatically if severity allows):
+redact_logs
 Needs approval: Removing verbose logging, redacting secrets in code, deploying the fix.
 Escalate to: Security on-call engineer.

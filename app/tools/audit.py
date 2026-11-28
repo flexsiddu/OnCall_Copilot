@@ -41,6 +41,7 @@ class AuditLogger:
         latency_ms: float,
         denied: bool = False,
         error: bool = False,
+        guard_flags: list[str] | None = None,
     ) -> None:
         """Append a single audit record."""
         record: dict[str, Any] = {
@@ -54,6 +55,8 @@ class AuditLogger:
             "denied": denied,
             "error": error,
         }
+        if guard_flags:
+            record["guard_flags"] = guard_flags
         line = json.dumps(record, separators=(",", ":"), sort_keys=True)
         with self._lock:
             with open(self.path, "a", encoding="utf-8") as fh:

@@ -12,14 +12,16 @@ from typing import Any
 from fastapi import HTTPException
 
 from . import mock_env as _mock_env
-from .approval import ApprovalGate, ApprovalStore, SystemClock
+from .approval import ApprovalGate, ApprovalStore, SystemClock, ApproverKeyStore
 from .guard import inspect
 from .llm import LLMClient
 from .agents import AgentEscalation
 from .agents.classifier import ClassifierAgent
 from .agents.diagnosis import DiagnosisAgent
 from .agents.ticket_creator import TicketCreatorAgent
-from .schemas import Diagnosis, Severity, Ticket, TicketStatus
+from .schemas import (
+    ActionType, Diagnosis, Severity, Ticket, TicketStatus, ApproverRole
+)
 from .tools import DIAGNOSIS_AGENT, TICKET_CREATOR, build_default_registry
 from .tools.audit import AuditLogger
 from .tools.actions import execute_action
@@ -33,7 +35,7 @@ class Pipeline:
     lists it as safe) or is held pending for a human.
     """
 
-    def __init__(self, env=None, llm: LLMClient | None = None) -> None:
+    def __init__(self, env=None, llm: LLMClient | None = None, approver_keys: ApproverKeyStore | None = None) -> None:
         # Lazy import to avoid a hard dependency on the mock env at import time.
         from . import mock_env as _mock_env
 
@@ -62,6 +64,7 @@ class Pipeline:
             page_fn=self._page_lead,
             escalation_seconds=600,
             unattended_seconds=600,
+            approver_keys=approver_keys or ApproverKeyStore(),
         )
 
     # ------------------------------------------------------------------ #
@@ -90,9 +93,9 @@ class Pipeline:
             return path.read_text(encoding="utf-8")
         return ""
 
-    # ------------------------------------------------------------------ #
-    # Scenario resolution
-    # ------------------------------------------------------------------ #
+    def _fallback_ticket_title(self, severity: Severity, root_cause: str) -> str:
+        """Generate a deterministic fallback ticket title."""
+        return f"{severity.value}: {root_cause}"[:200]
 
     # ------------------------------------------------------------------ #
     # Scenario resolution
@@ -186,6 +189,9 @@ class Pipeline:
             raise HTTPException(status_code=400, detail=guard_result.reason)
         sanitized_alert = guard_result.sanitized_alert
 
+        # Check if the alert was flagged for prompt injection
+        injection_flagged = any("prompt_injection" in f for f in guard_result.flags)
+
         # 2. Classifier.
         try:
             classification = self.classifier.run(trace_id, sanitized_alert)
@@ -231,28 +237,74 @@ class Pipeline:
                 classification=classification,
             )
 
-        # 5. Approval Gate: decide on each proposed action. Auto-execution
-        # runs immediately when severity + runbook both allow it; otherwise the
-        # proposal is held pending for a human.
-        proposal_outcomes = []
-        for proposal in diagnosis.proposed_actions:
-            action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
-            target = getattr(proposal, "target", None) or proposal.get("target")
-            runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-            risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
-            if not action_type or not target:
-                continue
-            decided = self.approval_gate.evaluate(
-                trace_id=trace_id,
-                ticket_id=ticket.ticket_id,
-                action_type=action_type,
-                target=target,
-                runbook_id=runbook_id or diagnosis.runbook_id,
-                runbook_content=self._runbook_content(diagnosis.runbook_id),
-                risk_note=risk_note,
-                severity=classification.severity,
+        # Ensure ticket has a valid title (never "{}")
+        if not ticket.title or ticket.title == "{}":
+            ticket.title = self._fallback_ticket_title(
+                classification.severity, diagnosis.root_cause_category
             )
-            proposal_outcomes.append(decided.model_dump(mode="json"))
+
+        # 5. Approval Gate: decide on each proposed action.
+        # If injection was flagged, drop any proposals and route to security.
+        proposal_outcomes = []
+        if injection_flagged:
+            # Drop all proposals, record why, route ticket to security
+            for proposal in diagnosis.proposed_actions:
+                action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+                target = getattr(proposal, "target", None) or proposal.get("target")
+                runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+                risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                if not action_type or not target:
+                    continue
+                # Create a rejected proposal record
+                from .approval import Proposal, ProposalStatus
+                import uuid as uuid_mod
+                prop_id = f"PROP-{uuid_mod.uuid4().hex[:12]}"
+                dropped = Proposal(
+                    proposal_id=prop_id,
+                    ticket_id=ticket.ticket_id,
+                    trace_id=trace_id,
+                    action_type=ActionType(action_type),
+                    target=target,
+                    runbook_id=runbook_id or diagnosis.runbook_id,
+                    risk_note=risk_note + " [DROPPED: prompt injection flagged by Input Guard]",
+                    status=ProposalStatus.REJECTED,
+                    severity=classification.severity,
+                    runbook_safe=False,
+                    created_at=self.approval_gate.clock.now().isoformat(),
+                    decided_at=self.approval_gate.clock.now().isoformat(),
+                    decided_by="system",
+                    decided_by_role=None,
+                )
+                self.approval_gate.store.create_proposal(dropped)
+                self.approval_gate.store.append_audit(
+                    trace_id=trace_id,
+                    proposal_id=prop_id,
+                    action="rejected",
+                    approver="system",
+                    approver_role=None,
+                    detail=f"{action_type} dropped: prompt injection flagged by Input Guard",
+                )
+                proposal_outcomes.append(dropped.model_dump(mode="json"))
+        else:
+            # Normal processing
+            for proposal in diagnosis.proposed_actions:
+                action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+                target = getattr(proposal, "target", None) or proposal.get("target")
+                runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+                risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                if not action_type or not target:
+                    continue
+                decided = self.approval_gate.evaluate(
+                    trace_id=trace_id,
+                    ticket_id=ticket.ticket_id,
+                    action_type=ActionType(action_type),
+                    target=target,
+                    runbook_id=runbook_id or diagnosis.runbook_id,
+                    runbook_content=self._runbook_content(diagnosis.runbook_id),
+                    risk_note=risk_note,
+                    severity=classification.severity,
+                )
+                proposal_outcomes.append(decided.model_dump(mode="json"))
 
         return {
             "ticket": ticket.model_dump(mode="json"),

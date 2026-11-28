@@ -9,17 +9,22 @@ Generator. Run with:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from . import mock_env
-from .approval import ApprovalGate, ApprovalStore, ProposalStatus, SystemClock
+from .approval import (
+    ApprovalGate, ApprovalStore, ApprovalSweeper, ApproverKeyStore,
+    ProposalStatus, SystemClock, FakeClock
+)
 from .agents.report_generator import AI_LABEL, ReportGeneratorAgent
 from .pipeline import Pipeline
 from .schemas import Severity, TicketCreate, TicketStatus
 from .tools.actions import execute_action
+from .llm import get_global_rate_limiter
 
 
 class ApproveRequest(BaseModel):
@@ -45,6 +50,46 @@ def _load_approval_timeouts() -> tuple[int, int]:
     )
 
 
+def _load_approver_keys() -> ApproverKeyStore:
+    """Load approver API keys from environment variables.
+
+    Expected format:
+    APPROVER_KEY_<NAME>=<raw_key>:<role>
+    e.g. APPROVER_KEY_ALEX=abc123:engineer
+         APPROVER_KEY_PRIYA=def456:lead
+    """
+    import os
+    store = ApproverKeyStore()
+    for key, value in os.environ.items():
+        if key.startswith("APPROVER_KEY_"):
+            identity = key[len("APPROVER_KEY_"):].lower()
+            try:
+                raw_key, role_str = value.split(":", 1)
+                role = {"engineer": "engineer", "lead": "lead"}.get(role_str.lower())
+                if role:
+                    store.add_key(raw_key, identity, role)
+            except ValueError:
+                pass  # Invalid format, skip
+    return store
+
+
+# Global semaphore for /alerts endpoint concurrency control
+_alerts_semaphore: Any = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan handler."""
+    global _alerts_semaphore
+    import asyncio
+    # Semaphore to limit concurrent /alerts requests
+    _alerts_semaphore = asyncio.Semaphore(10)
+    # Start the approval sweeper in background
+    yield
+    # Cleanup on shutdown
+    # Note: In production, properly stop the sweeper
+
+
 def create_app(
     env: mock_env.MockEnv | None = None,
     *,
@@ -58,22 +103,30 @@ def create_app(
     Components can be injected for testing (e.g. a pipeline whose tools are
     stubbed so no network is required).
     """
+    import asyncio
+    global _alerts_semaphore
+    _alerts_semaphore = asyncio.Semaphore(10)
+
     if env is None:
         env = mock_env.MockEnv()
 
     app = FastAPI(
         title="OnCall Copilot",
         description="Agentic incident-triage system.",
-        version="0.2.0",
+        version="0.3.0",
+        lifespan=lifespan,
     )
     app.include_router(mock_env.build_router(env))
+
+    # Load approver keys from environment
+    approver_keys = _load_approver_keys()
 
     # ------------------------------------------------------------------ #
     # Pipeline
     # ------------------------------------------------------------------ #
 
     if pipeline is None:
-        pipeline = Pipeline(env=env)
+        pipeline = Pipeline(env=env, approver_keys=approver_keys)
 
     # Report Generator: runs when a ticket is closed (triggered via
     # POST /reports/{ticket_id}).
@@ -113,7 +166,10 @@ def create_app(
             page_fn=page_lead,
             escalation_seconds=escalation_seconds,
             unattended_seconds=unattended_seconds,
+            approver_keys=approver_keys,
         )
+        # Start the background sweeper
+        approval_gate.start_sweeper(interval_seconds=30)
 
     gate = approval_gate
 
@@ -126,24 +182,31 @@ def create_app(
         }
 
     @app.post("/alerts", tags=["triage"])
-    def post_alert(alert: dict[str, Any], scenario_id: str | None = Query(default=None)):
-        """Run the triage pipeline for an alert and return the ticket + trace_id."""
-        return pipeline.run(alert, scenario_id=scenario_id)
+    async def post_alert(alert: dict[str, Any], scenario_id: str | None = Query(default=None)):
+        """Run the triage pipeline for an alert and return the ticket + trace_id.
+
+        Rate limited by global semaphore (max 10 concurrent).
+        """
+        global _alerts_semaphore
+        async with _alerts_semaphore:
+            return pipeline.run(alert, scenario_id=scenario_id)
 
     # ------------------------------------------------------------------ #
-    # Approval Gate (human-only endpoints, simple API key).
-    # Agents have no route to these: no tool is registered for them and they
-    # require the approval API key.
+    # Approval Gate (human-only endpoints, per-approver API keys with hmac).
+    # Agents have no route to these: no tool is registered for them.
     # ------------------------------------------------------------------ #
 
-    def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
-        if x_api_key is None or x_api_key != gate.api_key:
-            raise HTTPException(
-                status_code=401, detail="Invalid or missing approval API key"
-            )
+    def _require_api_key(x_api_key: str | None = Header(default=None)) -> tuple[str, str]:
+        """Verify API key and return (identity, role)."""
+        if x_api_key is None:
+            raise HTTPException(status_code=401, detail="Missing approval API key")
+        approver_key = gate.approver_keys.verify_key(x_api_key)
+        if approver_key is None:
+            raise HTTPException(status_code=401, detail="Invalid approval API key")
+        return approver_key.identity, approver_key.role.value
 
     @app.get("/approvals/{proposal_id}", tags=["approvals"])
-    def get_proposal(proposal_id: str) -> dict[str, Any]:
+    def get_proposal(proposal_id: str, _: tuple = __import__("fastapi").Depends(_require_api_key)) -> dict[str, Any]:
         proposal = gate.store.get_proposal(proposal_id)
         if proposal is None:
             raise HTTPException(status_code=404, detail=f"Proposal not found: {proposal_id}")
@@ -153,6 +216,7 @@ def create_app(
     def list_proposals(
         ticket_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        _: tuple = __import__("fastapi").Depends(_require_api_key),
     ) -> list[dict[str, Any]]:
         proposal_status = ProposalStatus(status) if status else None
         return [
@@ -161,7 +225,7 @@ def create_app(
         ]
 
     @app.get("/approvals/audit", tags=["approvals"])
-    def list_audit(proposal_id: str | None = Query(default=None)):
+    def list_audit(proposal_id: str | None = Query(default=None), _: tuple = __import__("fastapi").Depends(_require_api_key)):
         return [
             r.model_dump(mode="json")
             for r in gate.store.list_audit(proposal_id=proposal_id)
@@ -174,9 +238,9 @@ def create_app(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Approve a pending proposal and execute it (humans only)."""
-        _require_api_key(x_api_key)
+        identity, role = _require_api_key(x_api_key)
         try:
-            proposal = gate.approve(proposal_id, approver=request.approver, api_key=x_api_key)
+            proposal = gate.approve(proposal_id, x_api_key)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return proposal.model_dump(mode="json")
@@ -188,9 +252,9 @@ def create_app(
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Reject a pending proposal without executing it (humans only)."""
-        _require_api_key(x_api_key)
+        identity, role = _require_api_key(x_api_key)
         try:
-            proposal = gate.reject(proposal_id, approver=request.approver, api_key=x_api_key)
+            proposal = gate.reject(proposal_id, x_api_key)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return proposal.model_dump(mode="json")
@@ -198,7 +262,7 @@ def create_app(
     @app.post("/approvals/check-timeouts", tags=["approvals"])
     def check_timeouts(x_api_key: str | None = Header(default=None)):
         """Manually trigger timeout evaluation (humans only)."""
-        _require_api_key(x_api_key)
+        identity, role = _require_api_key(x_api_key)
         changed = gate.check_timeouts()
         return {
             "changed": [p.model_dump(mode="json") for p in changed],
@@ -235,4 +299,14 @@ def create_app(
     return app
 
 
-app = create_app()
+# Create app lazily for testing; in production this runs at import time.
+# Tests should use the `client` fixture from conftest.py which calls create_app()
+# after setting up approver keys.
+try:
+    import os
+    if os.environ.get("APPROVER_KEY_ALEX"):
+        app = create_app()
+    else:
+        app = None  # type: ignore
+except Exception:
+    app = None  # type: ignore

@@ -8,6 +8,7 @@ Likely causes:
 - Transient spike (batch job, reindex, cache warm-up) with no sustained impact.
 - A single noisy neighbor process.
 - Underlying capacity issue only if the spike does not return to baseline.
-Safe actions (may run automatically if severity allows): None. No remediation is needed for a transient spike.
+Safe actions (may run automatically if severity allows):
+None
 Needs approval: Any action; investigate before changing anything.
 Escalate to: Backend on-call engineer if the spike is sustained or repeats.

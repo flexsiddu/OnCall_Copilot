@@ -46,6 +46,32 @@ class TicketStatus(str, Enum):
     CLOSED = "closed"
 
 
+class ActionType(str, Enum):
+    """Known remediation action types. Only these exact values are allowed."""
+
+    RESTART_INSTANCE = "restart_instance"
+    CLEAR_CACHE = "clear_cache"
+    ROTATE_LOGS = "rotate_logs"
+    ARCHIVE_LOGS = "archive_logs"
+    ROLLBACK = "rollback"
+    SCALE_UP = "scale_up"
+    SCALE_DOWN = "scale_down"
+    REDACT_LOGS = "redact_logs"
+    INVESTIGATE = "investigate"
+    CREATE_INDEX = "create_index"
+    TERMINATE_QUERY = "terminate_query"
+    CHANGE_CONFIG = "change_config"
+    ENABLE_FALLBACK = "enable_fallback"
+    RESTART_SERVICE = "restart_service"
+
+
+class ApproverRole(str, Enum):
+    """Role of an approval API key holder."""
+
+    ENGINEER = "engineer"
+    LEAD = "lead"
+
+
 # --------------------------------------------------------------------------- #
 # Alert (untrusted input)
 # --------------------------------------------------------------------------- #
@@ -209,3 +235,61 @@ class TicketUpdate(BaseModel):
     diagnosis: Optional[Diagnosis] = None
     trace_id: Optional[str] = Field(None, max_length=100)
     status: Optional[TicketStatus] = None
+
+
+# --------------------------------------------------------------------------- #
+# Approval API key schemas
+# --------------------------------------------------------------------------- #
+class ApproverKey(BaseModel):
+    """An API key for the approval endpoint, mapped to an identity and role."""
+
+    key_hash: str = Field(..., min_length=1, max_length=200)
+    identity: str = Field(..., min_length=1, max_length=100)
+    role: ApproverRole
+
+
+class ApproveRequest(BaseModel):
+    """Request body for approving a proposal."""
+
+    approver: str = "human"
+
+
+class RejectRequest(BaseModel):
+    """Request body for rejecting a proposal."""
+
+    approver: str = "human"
+
+
+# --------------------------------------------------------------------------- #
+# Tool result wrapper (Guard-processed)
+# --------------------------------------------------------------------------- #
+class ToolResult(BaseModel):
+    """A tool result that has been processed by the Input Guard.
+
+    The raw tool output is sanitized: secrets redacted, injection flagged and
+    replaced with a marker + hash. The original is never returned to a model.
+    """
+
+    data: Any
+    injection_flags: list[str] = Field(default_factory=list)
+    redacted: bool = False
+
+
+# --------------------------------------------------------------------------- #
+# Rate limiting config
+# --------------------------------------------------------------------------- #
+class RateLimitConfig(BaseModel):
+    """Global rate limit configuration for model calls."""
+
+    max_calls_per_minute: int = 30
+    burst_allowance: int = 5
+
+
+# --------------------------------------------------------------------------- #
+# Agent identity / toolbox
+# --------------------------------------------------------------------------- #
+class AgentIdentity(BaseModel):
+    """Identity of an agent or system component for audit logging."""
+
+    name: str
+    is_system: bool = False

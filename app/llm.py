@@ -13,11 +13,15 @@ without a real Nvidia NIM key.
 The actual completion is performed by ``_raw_complete`` which wraps the
 OpenAI-compatible Nvidia NIM client. Unit tests can replace it (or pass a
 stub callable) so no network is required.
+
+Global rate limiting: approximately 30 model calls per minute with burst
+allowance.
 """
 
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,6 +45,10 @@ MAX_FALLBACK_ATTEMPTS = 2
 
 # Status codes that Tenacity retries with exponential backoff.
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+# Global rate limiting
+DEFAULT_MAX_CALLS_PER_MINUTE = 30
+DEFAULT_BURST_ALLOWANCE = 5
 
 
 def _load_config(path: str = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -75,6 +83,10 @@ class TokenBudgetExceeded(LLMEscalation):
     """Raised when the per-incident token budget is exhausted."""
 
 
+class RateLimitExceeded(LLMEscalation):
+    """Raised when the global rate limit is exceeded."""
+
+
 # --------------------------------------------------------------------------- #
 # Call result
 # --------------------------------------------------------------------------- #
@@ -93,18 +105,87 @@ class LLMCall:
 
 
 # --------------------------------------------------------------------------- #
+# Rate limiter
+# --------------------------------------------------------------------------- #
+
+
+class RateLimiter:
+    """Token bucket rate limiter for global model call rate limiting."""
+
+    def __init__(
+        self,
+        max_calls_per_minute: int = DEFAULT_MAX_CALLS_PER_MINUTE,
+        burst_allowance: int = DEFAULT_BURST_ALLOWANCE,
+    ) -> None:
+        self.max_calls_per_minute = max_calls_per_minute
+        self.burst_allowance = burst_allowance
+        self._tokens = float(burst_allowance)
+        self._last_refill = time.monotonic()
+        self._lock = threading.Lock()
+
+    def _refill(self) -> None:
+        now = time.monotonic()
+        elapsed = now - self._last_refill
+        # Refill at rate of max_calls_per_minute / 60 per second
+        refill_rate = self.max_calls_per_minute / 60.0
+        self._tokens = min(self.burst_allowance, self._tokens + elapsed * refill_rate)
+        self._last_refill = now
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+        """Acquire a token for a model call.
+
+        Returns True if acquired, False if not acquired and not blocking.
+        """
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while True:
+            with self._lock:
+                self._refill()
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return True
+                if not blocking:
+                    return False
+            # Wait a bit before retrying
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.1, remaining))
+            else:
+                time.sleep(0.1)
+
+    def release(self) -> None:
+        """Release a token (not used in current implementation)."""
+        with self._lock:
+            self._tokens = min(self.burst_allowance, self._tokens + 1.0)
+
+
+# Global rate limiter instance
+_global_rate_limiter: RateLimiter | None = None
+
+
+def get_global_rate_limiter() -> RateLimiter:
+    """Get or create the global rate limiter."""
+    global _global_rate_limiter
+    if _global_rate_limiter is None:
+        _global_rate_limiter = RateLimiter()
+    return _global_rate_limiter
+
+
+# --------------------------------------------------------------------------- #
 # LLM client
 # --------------------------------------------------------------------------- #
 
 
 class LLMClient:
-    """Nvidia NIM chat client with retries, fallback, token budgeting."""
+    """Nvidia NIM chat client with retries, fallback, token budgeting, and global rate limiting."""
 
     def __init__(
         self,
         config_path: str = DEFAULT_CONFIG_PATH,
         openai_client: OpenAI | None = None,
         complete_fn: Callable[..., Any] | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self.config = _load_config(path=config_path)
         self.api_key = os.environ.get("NVIDIA_API_KEY", "")
@@ -128,6 +209,9 @@ class LLMClient:
         # OpenAI-compatible NIM client is used.
         self._complete_fn = complete_fn
         self._client = openai_client
+
+        # Rate limiter
+        self._rate_limiter = rate_limiter or get_global_rate_limiter()
 
     # ------------------------------------------------------------------ #
     # Configuration helpers
@@ -160,7 +244,7 @@ class LLMClient:
 
     # ------------------------------------------------------------------ #
     # Fault injection
-# ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
 
     def _maybe_fault_inject(self) -> None:
         """If fault injection is active, consume one call and raise HTTP 429."""
@@ -223,13 +307,20 @@ class LLMClient:
     ) -> LLMCall:
         """One completion attempt, including fault injection."""
         self._maybe_fault_inject()
-        response = self._raw_complete(
-            model=model,
-            messages=messages,
-            tools=tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
+        # Acquire rate limiter token
+        if not self._rate_limiter.acquire(blocking=True, timeout=30.0):
+            raise RateLimitExceeded("Global rate limit exceeded for model calls")
+        try:
+            response = self._raw_complete(
+                model=model,
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        finally:
+            # Rate limiter token is consumed on acquire, not released
+            pass
         return self._parse_response(response)
 
     @staticmethod
@@ -304,6 +395,8 @@ class LLMClient:
         switches to the fallback model (with retries). If that also fails it
         raises :class:`LLMEscalation`. Tokens are accumulated per
         ``trace_id`` and the budget is enforced.
+
+        Global rate limiting is applied per call.
         """
         model = model or self.model_for("primary")
         fallback = self.model_for("fallback")
@@ -323,6 +416,8 @@ class LLMClient:
             )
         except TokenBudgetExceeded:
             raise  # budget exhaustion is terminal: no retry, no fallback
+        except RateLimitExceeded:
+            raise  # rate limit is terminal
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if fallback and fallback != model:

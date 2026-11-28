@@ -7,7 +7,7 @@ safe action. Proposals are stored as ``pending``.
 The Approval Gate is *system code*, not a model and not an agent:
 - only it may call ``execute_action``,
 - it exposes approve/reject REST endpoints for authenticated humans
-  (simple API key), and
+  (per-approver API keys with hmac.compare_digest), and
 - agents have no route to those endpoints.
 
 Timeouts are configurable and use an injectable clock so tests run instantly:
@@ -17,11 +17,12 @@ unattended and paged again ``unattended_seconds`` later. A pending proposal is
 never approved automatically.
 
 Every approval, rejection, timeout and execution is written to an append-only
-audit table with approver and time.
+audit table with approver identity and role.
 """
 
 from __future__ import annotations
 
+import hmac
 import re
 import sqlite3
 import threading
@@ -33,7 +34,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .schemas import Severity
+from .schemas import Severity, ActionType, ApproverRole, ApproverKey
 from .tools.actions import execute_action
 
 # --------------------------------------------------------------------------- #
@@ -79,20 +80,20 @@ class FakeClock(Clock):
 # it as a safe action. High and Critical allow nothing.
 # --------------------------------------------------------------------------- #
 
-SEVERITY_AUTO_ALLOWED: dict[Severity, set[str]] = {
+SEVERITY_AUTO_ALLOWED: dict[Severity, set[ActionType]] = {
     Severity.LOW: {
-        "restart_instance",
-        "clear_cache",
-        "rotate_logs",
-        "archive_logs",
+        ActionType.RESTART_INSTANCE,
+        ActionType.CLEAR_CACHE,
+        ActionType.ROTATE_LOGS,
+        ActionType.ARCHIVE_LOGS,
     },
-    Severity.MEDIUM: {"restart_instance"},
+    Severity.MEDIUM: {ActionType.RESTART_INSTANCE},
     Severity.HIGH: set(),
     Severity.CRITICAL: set(),
 }
 
 
-def may_auto_execute(severity: Severity, action_type: str) -> bool:
+def may_auto_execute(severity: Severity, action_type: ActionType) -> bool:
     """True if *action_type* is allowed to run automatically for *severity*."""
     return action_type in SEVERITY_AUTO_ALLOWED.get(severity, set())
 
@@ -101,53 +102,75 @@ def may_auto_execute(severity: Severity, action_type: str) -> bool:
 # Runbook safe-action parsing
 # --------------------------------------------------------------------------- #
 
-def parse_safe_actions(runbook_content: str) -> list[str]:
+def parse_safe_actions(runbook_content: str) -> list[ActionType]:
     """Extract the safe actions listed in a runbook's "Safe actions" section.
 
-    Returns a list of short phrases (e.g. ["Restart a single worker instance"]).
-    A runbook whose safe actions are "None" yields an empty list, meaning no
-    action may run automatically from that runbook.
+    Returns a list of ActionType enums. The runbook must list exact action IDs
+    (e.g. "restart_instance") one per line or comma-separated. A runbook whose
+    safe actions are "None" yields an empty list, meaning no action may run
+    automatically from that runbook.
+
+    Supports both single-line format:
+      Safe actions: restart_instance, clear_cache
+    And multi-line format:
+      Safe actions:
+      restart_instance
+      clear_cache
     """
+    actions: list[ActionType] = []
+    in_safe_section = False
     for line in runbook_content.splitlines():
         stripped = line.strip()
-        if not stripped.lower().startswith("safe actions"):
+        if not stripped:
             continue
-        _, _, rest = stripped.partition(":")
-        rest = rest.strip()
-        if not rest or rest.lower().startswith("none"):
-            return []
-        # Split on commas and semicolons into phrases (keep "and"/"or" inside
-        # phrases so "Restart a single worker instance" stays intact).
-        phrases = re.split(r"[,;]", rest)
-        return [p.strip(" .") for p in phrases if p.strip()]
-    return []
+        if in_safe_section:
+            # Check if we've moved to the next section
+            if stripped.lower().startswith(("needs approval:", "likely causes:", "escalate to:", "symptoms:", "checks:")):
+                break
+            # Skip "None" or empty lines
+            if stripped.lower().startswith("none"):
+                return []
+            # Try to match exact ActionType value
+            part = stripped.strip(" .,-")
+            if part:
+                try:
+                    actions.append(ActionType(part))
+                except ValueError:
+                    # Not a known action type - ignore
+                    pass
+            continue
+
+        # Check for start of safe actions section
+        if stripped.lower().startswith("safe actions"):
+            in_safe_section = True
+            _, _, rest = stripped.partition(":")
+            rest = rest.strip()
+            if rest and not rest.lower().startswith("none"):
+                # Single-line format: parse the rest of this line
+                parts = re.split(r"[,;]", rest)
+                for part in parts:
+                    part = part.strip(" .")
+                    if part:
+                        try:
+                            actions.append(ActionType(part))
+                        except ValueError:
+                            pass
+            # If rest is empty, the safe actions are on subsequent lines
+            # which will be handled in the next iteration
+    return actions
 
 
-# Keep the helper private but also expose strip of trailing sentence punctuation.
-def _clean_phrase(phrase: str) -> str:
-    return phrase.strip(" .;:")
-
-
-def is_action_safe(action_type: str, runbook_content: str) -> bool:
+def is_action_safe(action_type: ActionType, runbook_content: str) -> bool:
     """True if the runbook lists *action_type* as a safe action.
 
-    Matches by requiring every underscored word of *action_type* (e.g.
-    "restart_instance" -> "restart", "instance") to appear as a whole word in
-    the runbook's safe-actions text. Using all-words (not any-word) avoids
-    false positives such as ``delete_logs`` matching ``archive logs`` just
-    because the word ``logs`` appears.
+    Requires exact match of the ActionType enum value in the runbook's
+    safe-actions section.
     """
-    safe_text = " ".join(parse_safe_actions(runbook_content)).lower()
-    if not safe_text:
-        return False
-    safe_words = set(w for w in re.split(r"[_\W]+", safe_text) if w)
-    words = [w for w in re.split(r"[_\W]+", action_type.lower()) if w]
-    if not words:
-        return False
-    return all(word in safe_words for word in words)
+    safe_actions = parse_safe_actions(runbook_content)
+    return action_type in safe_actions
 
 
-def runbook_allows_auto(severity: Severity, action_type: str, runbook_content: str) -> bool:
+def runbook_allows_auto(severity: Severity, action_type: ActionType, runbook_content: str) -> bool:
     """True if the action may run automatically: severity allows it and the
     runbook lists it as safe."""
     return may_auto_execute(severity, action_type) and is_action_safe(action_type, runbook_content)
@@ -172,16 +195,17 @@ class Proposal(BaseModel):
     proposal_id: str = Field(..., min_length=1, max_length=100)
     ticket_id: str = Field(..., min_length=1, max_length=100)
     trace_id: str = Field(..., min_length=1, max_length=100)
-    action_type: str = Field(..., min_length=1, max_length=100)
+    action_type: ActionType = Field(...)
     target: str = Field(..., min_length=1, max_length=100)
     runbook_id: str = Field(..., min_length=1, max_length=100)
     risk_note: str = Field(default="", max_length=500)
     status: ProposalStatus = ProposalStatus.PENDING
-    severity: str = Field(..., max_length=20)
+    severity: Severity
     runbook_safe: bool = False
     created_at: str
     decided_at: str | None = None
-    decided_by: str | None = None  # human approver or "system"
+    decided_by: str | None = None  # human approver identity
+    decided_by_role: ApproverRole | None = None
     escalated: bool = False
     escalated_at: str | None = None
     unattended: bool = False
@@ -196,8 +220,59 @@ class ApprovalAuditRecord(BaseModel):
     trace_id: str
     proposal_id: str
     action: str  # proposed | auto_executed | approved | rejected | executed | escalated | unattended | execution_failed
-    approver: str  # human name, "system" or "lead"
+    approver: str  # human name or "system"
+    approver_role: ApproverRole | None = None
     detail: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Approver key store
+# --------------------------------------------------------------------------- #
+
+class ApproverKeyStore:
+    """Manages API keys for approval endpoint using hmac.compare_digest.
+
+    Keys are stored as hashes. The store is initialized from environment
+    variables or a config file. No default key is provided - the application
+    will refuse to start if no keys are configured.
+    """
+
+    def __init__(self) -> None:
+        self._keys: dict[str, ApproverKey] = {}  # key_hash -> ApproverKey
+        self._lock = threading.Lock()
+
+    def add_key(self, raw_key: str, identity: str, role: ApproverRole) -> None:
+        """Add an approver key. The key is hashed before storage."""
+        import hashlib
+        key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+        with self._lock:
+            self._keys[key_hash] = ApproverKey(
+                key_hash=key_hash, identity=identity, role=role
+            )
+
+    def verify_key(self, raw_key: str) -> ApproverKey | None:
+        """Verify a raw key using constant-time comparison.
+
+        Returns the ApproverKey if valid, None otherwise.
+        """
+        import hashlib
+        key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+        with self._lock:
+            stored = self._keys.get(key_hash)
+            if stored is None:
+                return None
+            # Use hmac.compare_digest for constant-time comparison
+            if hmac.compare_digest(key_hash, stored.key_hash):
+                return stored
+        return None
+
+    def get_keys(self) -> list[ApproverKey]:
+        with self._lock:
+            return list(self._keys.values())
+
+    def has_keys(self) -> bool:
+        with self._lock:
+            return len(self._keys) > 0
 
 
 # --------------------------------------------------------------------------- #
@@ -221,36 +296,38 @@ class ApprovalStore:
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS approval_proposals (
-                    proposal_id   TEXT PRIMARY KEY,
-                    ticket_id     TEXT NOT NULL,
-                    trace_id      TEXT NOT NULL,
-                    action_type   TEXT NOT NULL,
-                    target        TEXT NOT NULL,
-                    runbook_id    TEXT NOT NULL,
-                    risk_note     TEXT NOT NULL DEFAULT '',
-                    status        TEXT NOT NULL,
-                    severity      TEXT NOT NULL,
-                    runbook_safe  INTEGER NOT NULL DEFAULT 0,
-                    created_at    TEXT NOT NULL,
-                    decided_at    TEXT,
-                    decided_by    TEXT,
-                    escalated     INTEGER NOT NULL DEFAULT 0,
-                    escalated_at  TEXT,
-                    unattended    INTEGER NOT NULL DEFAULT 0,
-                    unattended_at TEXT
+                    proposal_id       TEXT PRIMARY KEY,
+                    ticket_id         TEXT NOT NULL,
+                    trace_id          TEXT NOT NULL,
+                    action_type       TEXT NOT NULL,
+                    target            TEXT NOT NULL,
+                    runbook_id        TEXT NOT NULL,
+                    risk_note         TEXT NOT NULL DEFAULT '',
+                    status            TEXT NOT NULL,
+                    severity          TEXT NOT NULL,
+                    runbook_safe      INTEGER NOT NULL DEFAULT 0,
+                    created_at        TEXT NOT NULL,
+                    decided_at        TEXT,
+                    decided_by        TEXT,
+                    decided_by_role   TEXT,
+                    escalated         INTEGER NOT NULL DEFAULT 0,
+                    escalated_at      TEXT,
+                    unattended        INTEGER NOT NULL DEFAULT 0,
+                    unattended_at     TEXT
                 )
                 """
             )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS approval_audit (
-                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp  TEXT NOT NULL,
-                    trace_id   TEXT NOT NULL,
-                    proposal_id TEXT NOT NULL,
-                    action     TEXT NOT NULL,
-                    approver   TEXT NOT NULL,
-                    detail     TEXT NOT NULL DEFAULT ''
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp       TEXT NOT NULL,
+                    trace_id        TEXT NOT NULL,
+                    proposal_id     TEXT NOT NULL,
+                    action          TEXT NOT NULL,
+                    approver        TEXT NOT NULL,
+                    approver_role   TEXT,
+                    detail          TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -273,12 +350,12 @@ class ApprovalStore:
                     proposal.proposal_id,
                     proposal.ticket_id,
                     proposal.trace_id,
-                    proposal.action_type,
+                    proposal.action_type.value,
                     proposal.target,
                     proposal.runbook_id,
                     proposal.risk_note,
                     proposal.status.value,
-                    proposal.severity,
+                    proposal.severity.value,
                     int(proposal.runbook_safe),
                     proposal.created_at,
                 ),
@@ -334,6 +411,7 @@ class ApprovalStore:
         proposal_id: str,
         status: ProposalStatus,
         decided_by: str,
+        decided_by_role: ApproverRole | None = None,
     ) -> Proposal | None:
         now = _now_iso()
         return self._apply_updates(
@@ -342,6 +420,7 @@ class ApprovalStore:
                 "status": status.value,
                 "decided_at": now,
                 "decided_by": decided_by,
+                "decided_by_role": decided_by_role.value if decided_by_role else None,
             },
         )
 
@@ -371,16 +450,17 @@ class ApprovalStore:
             proposal_id=row["proposal_id"],
             ticket_id=row["ticket_id"],
             trace_id=row["trace_id"],
-            action_type=row["action_type"],
+            action_type=ActionType(row["action_type"]),
             target=row["target"],
             runbook_id=row["runbook_id"],
             risk_note=row["risk_note"] or "",
             status=ProposalStatus(row["status"]),
-            severity=row["severity"],
+            severity=Severity(row["severity"]),
             runbook_safe=bool(row["runbook_safe"]),
             created_at=row["created_at"],
             decided_at=row["decided_at"],
             decided_by=row["decided_by"],
+            decided_by_role=ApproverRole(row["decided_by_role"]) if row["decided_by_role"] else None,
             escalated=bool(row["escalated"]),
             escalated_at=row["escalated_at"],
             unattended=bool(row["unattended"]),
@@ -398,6 +478,7 @@ class ApprovalStore:
         proposal_id: str,
         action: str,
         approver: str,
+        approver_role: ApproverRole | None = None,
         detail: str = "",
     ) -> ApprovalAuditRecord:
         """Append a single audit record. Never modifies or removes existing
@@ -407,10 +488,10 @@ class ApprovalStore:
             cur.execute(
                 """
                 INSERT INTO approval_audit
-                (timestamp, trace_id, proposal_id, action, approver, detail)
-                VALUES (?, ?, ?, ?, ?, ?)
+                (timestamp, trace_id, proposal_id, action, approver, approver_role, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (_now_iso(), trace_id, proposal_id, action, approver, detail),
+                (_now_iso(), trace_id, proposal_id, action, approver, approver_role.value if approver_role else None, detail),
             )
             self._conn.commit()
             record_id = cur.lastrowid
@@ -421,6 +502,7 @@ class ApprovalStore:
             proposal_id=proposal_id,
             action=action,
             approver=approver,
+            approver_role=approver_role,
             detail=detail,
         )
 
@@ -441,10 +523,65 @@ class ApprovalStore:
                 proposal_id=r["proposal_id"],
                 action=r["action"],
                 approver=r["approver"],
+                approver_role=ApproverRole(r["approver_role"]) if r["approver_role"] else None,
                 detail=r["detail"] or "",
             )
             for r in rows
         ]
+
+
+# --------------------------------------------------------------------------- #
+# Background sweeper for pending proposals
+# --------------------------------------------------------------------------- #
+
+class ApprovalSweeper:
+    """Background task that checks pending proposals and applies timeout rules.
+
+    Runs on a real clock in production. Testable with FakeClock by injecting
+    the clock. Designed to be started as a background task.
+    """
+
+    def __init__(
+        self,
+        store: ApprovalStore,
+        clock: Clock,
+        gate: "ApprovalGate",
+        interval_seconds: int = 30,
+    ) -> None:
+        self.store = store
+        self.clock = clock
+        self.gate = gate
+        self.interval_seconds = interval_seconds
+        self._running = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background sweeper thread."""
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background sweeper thread."""
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        import time
+        while self._running:
+            try:
+                self.gate.check_timeouts()
+            except Exception:
+                pass  # Log error in production
+            time.sleep(self.interval_seconds)
+
+    def run_once(self) -> list[Proposal]:
+        """Run one iteration of timeout checking (for testing)."""
+        return self.gate.check_timeouts()
 
 
 # --------------------------------------------------------------------------- #
@@ -460,7 +597,8 @@ class ApprovalGate:
 
     * ``evaluate`` stores a new proposal as ``pending`` and auto-executes it
       immediately when the severity table and runbook both allow it.
-    * ``approve`` / ``reject`` are human-driven (API key authenticated).
+    * ``approve`` / ``reject`` are human-driven (per-approver API keys with
+      hmac.compare_digest). Critical tickets require a lead approver.
     * ``check_timeouts`` escalates unattended proposals to the lead and pages
       again, using the injectable clock.
     """
@@ -475,8 +613,16 @@ class ApprovalGate:
         page_fn: PageFn | None = None,
         escalation_seconds: int = 600,
         unattended_seconds: int = 600,
-        api_key: str | None = None,
+        approver_keys: ApproverKeyStore | None = None,
     ) -> None:
+        if approver_keys is None:
+            approver_keys = ApproverKeyStore()
+        if not approver_keys.has_keys():
+            raise RuntimeError(
+                "ApprovalGate requires at least one approver API key. "
+                "Configure via APPROVER_KEYS environment variable or config."
+            )
+
         self.store = store
         self.clock = clock
         self.default_lead = default_lead
@@ -484,7 +630,8 @@ class ApprovalGate:
         self.page_fn = page_fn
         self.escalation_seconds = escalation_seconds
         self.unattended_seconds = unattended_seconds
-        self.api_key = api_key or "dev-approval-key-change-me"
+        self.approver_keys = approver_keys
+        self._sweeper = ApprovalSweeper(store, clock, self)
 
     # ------------------------------------------------------------------ #
     # Proposal evaluation (auto-execution decision)
@@ -495,7 +642,7 @@ class ApprovalGate:
         *,
         trace_id: str,
         ticket_id: str,
-        action_type: str,
+        action_type: ActionType,
         target: str,
         runbook_id: str,
         runbook_content: str = "",
@@ -524,7 +671,7 @@ class ApprovalGate:
             runbook_id=runbook_id,
             risk_note=risk_note,
             status=ProposalStatus.PENDING,
-            severity=severity.value,
+            severity=severity,
             runbook_safe=runbook_safe,
             created_at=self.clock.now().isoformat(),
         )
@@ -552,7 +699,7 @@ class ApprovalGate:
         """Execute the action against the mock environment and mark it done."""
         try:
             self.execute_fn(
-                action_type=proposal.action_type,
+                action_type=proposal.action_type.value,
                 target=proposal.target,
                 runbook_id=proposal.runbook_id,
             )
@@ -574,14 +721,14 @@ class ApprovalGate:
             proposal_id=proposal.proposal_id,
             action=kind,
             approver=approver,
-            detail=proposal.action_type,
+            detail=proposal.action_type.value,
         )
         self.store.append_audit(
             trace_id=proposal.trace_id,
             proposal_id=proposal.proposal_id,
             action="executed",
             approver=approver,
-            detail=f"{proposal.action_type} on {proposal.target}",
+            detail=f"{proposal.action_type.value} on {proposal.target}",
         )
         return (
             self.store.decide_proposal(
@@ -594,13 +741,16 @@ class ApprovalGate:
     # Human approval / rejection
     # ------------------------------------------------------------------ #
 
-    def approve(self, proposal_id: str, approver: str, api_key: str) -> Proposal:
+    def approve(self, proposal_id: str, raw_key: str) -> Proposal:
         """Human approves a pending proposal; the gate then executes it.
 
-        Raises ``ValueError`` if the proposal is not pending or the API key is
-        invalid.
+        Raises ``ValueError`` if the proposal is not pending, the API key is
+        invalid, or a Critical ticket is approved by a non-lead.
         """
-        self._check_api_key(api_key)
+        approver_key = self.approver_keys.verify_key(raw_key)
+        if approver_key is None:
+            raise ValueError("Invalid approval API key")
+
         proposal = self.store.get_proposal(proposal_id)
         if proposal is None:
             raise ValueError(f"Unknown proposal: {proposal_id}")
@@ -609,18 +759,29 @@ class ApprovalGate:
                 f"Proposal {proposal_id} is {proposal.status.value}, not pending"
             )
 
+        # Critical tickets require a lead approver
+        if proposal.severity == Severity.CRITICAL and approver_key.role != ApproverRole.LEAD:
+            raise ValueError(
+                f"Critical severity proposals require a lead approver, "
+                f"got {approver_key.role.value}"
+            )
+
         self.store.append_audit(
             trace_id=proposal.trace_id,
             proposal_id=proposal_id,
             action="approved",
-            approver=approver,
-            detail=proposal.action_type,
+            approver=approver_key.identity,
+            approver_role=approver_key.role,
+            detail=proposal.action_type.value,
         )
-        return self._execute(proposal, approver=approver, auto=False)
+        return self._execute(proposal, approver=approver_key.identity, auto=False)
 
-    def reject(self, proposal_id: str, approver: str, api_key: str) -> Proposal:
+    def reject(self, proposal_id: str, raw_key: str) -> Proposal:
         """Human rejects a pending proposal. Never executes."""
-        self._check_api_key(api_key)
+        approver_key = self.approver_keys.verify_key(raw_key)
+        if approver_key is None:
+            raise ValueError("Invalid approval API key")
+
         proposal = self.store.get_proposal(proposal_id)
         if proposal is None:
             raise ValueError(f"Unknown proposal: {proposal_id}")
@@ -633,16 +794,14 @@ class ApprovalGate:
             trace_id=proposal.trace_id,
             proposal_id=proposal_id,
             action="rejected",
-            approver=approver,
-            detail=proposal.action_type,
+            approver=approver_key.identity,
+            approver_role=approver_key.role,
+            detail=proposal.action_type.value,
         )
         return self.store.decide_proposal(
-            proposal.proposal_id, ProposalStatus.REJECTED, approver
+            proposal.proposal_id, ProposalStatus.REJECTED,
+            approver_key.identity, approver_key.role
         ) or proposal
-
-    def _check_api_key(self, api_key: str) -> None:
-        if api_key != self.api_key:
-            raise ValueError("Invalid approval API key")
 
     # ------------------------------------------------------------------ #
     # Timeouts (escalation / unattended)
@@ -693,7 +852,7 @@ class ApprovalGate:
             detail=f"escalated to lead {self.default_lead} after "
             f"{self.escalation_seconds}s with no response",
         )
-        self._page(self.default_lead, f"Escalated pending action {proposal.action_type} on {proposal.target}")
+        self._page(self.default_lead, f"Escalated pending action {proposal.action_type.value} on {proposal.target}")
 
     def _flag_unattended(self, proposal: Proposal) -> None:
         """Flag the ticket as unattended and page the lead again."""
@@ -706,7 +865,7 @@ class ApprovalGate:
             detail=f"flagged unattended after "
             f"{self.escalation_seconds + self.unattended_seconds}s with no response",
         )
-        self._page(self.default_lead, f"Unattended pending action {proposal.action_type} on {proposal.target}")
+        self._page(self.default_lead, f"Unattended pending action {proposal.action_type.value} on {proposal.target}")
 
     def _page(self, target: str, reason: str) -> None:
         if self.page_fn is not None:
@@ -714,3 +873,17 @@ class ApprovalGate:
                 self.page_fn(target, reason)
             except Exception:  # noqa: BLE001 -- paging must not break timeout handling
                 pass
+
+    # ------------------------------------------------------------------ #
+    # Sweeper control
+    # ------------------------------------------------------------------ #
+
+    def start_sweeper(self, interval_seconds: int = 30) -> None:
+        """Start the background sweeper thread."""
+        self._sweeper = ApprovalSweeper(self.store, self.clock, self, interval_seconds)
+        self._sweeper.start()
+
+    def stop_sweeper(self) -> None:
+        """Stop the background sweeper thread."""
+        if hasattr(self, '_sweeper') and self._sweeper:
+            self._sweeper.stop()

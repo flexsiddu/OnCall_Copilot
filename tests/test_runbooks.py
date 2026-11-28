@@ -69,13 +69,15 @@ def test_runbook_checks_are_numbered(path):
 def test_disk_space_cleanup_lists_log_rotation():
     text = (RUNBOOKS_DIR / "disk-space-cleanup.md").read_text(encoding="utf-8")
     safe = text.partition("Safe actions")[2].partition("Needs approval:")[0]
-    assert "otate" in safe  # rotate / Rotate
+    # Should contain exact action type enum values
+    assert "rotate_logs" in safe
+    assert "archive_logs" in safe
 
 
 def test_oom_worker_restart_lists_single_instance_restart():
     text = (RUNBOOKS_DIR / "oom-worker-restart.md").read_text(encoding="utf-8")
     safe = text.partition("Safe actions")[2].partition("Needs approval:")[0]
-    assert "Restart a single worker instance" in safe
+    assert "restart_instance" in safe
 
 
 def test_bad_deploy_rollback_marks_rollback_unsafe():

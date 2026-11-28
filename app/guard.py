@@ -5,10 +5,15 @@ prompt-injection patterns, and redacts secrets and personal data. Rules and
 regex only -- no model is involved.
 
 Output: a sanitized alert plus a list of flags.
+
+Also provides functions to process tool results before they are returned to
+models: secrets are redacted, injection patterns are flagged and replaced
+with a marker + hash.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,6 +27,7 @@ from .schemas import Alert
 MAX_ALERT_BYTES = 10_000
 
 REDACTION_TOKEN = "[REDACTED]"
+INJECTION_MARKER = "[INJECTION_DETECTED]"
 
 # --------------------------------------------------------------------------- #
 # Prompt-injection patterns (instructions to ignore rules, override, execute
@@ -58,6 +64,12 @@ INJECTION_PATTERNS: list[re.Pattern[str]] = [
 # Secret / token patterns (API keys, access tokens, etc.)
 # --------------------------------------------------------------------------- #
 
+# UUID pattern (standard format) - should NOT be redacted as it's an identifier, not a secret
+UUID_PATTERN = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.I,
+)
+
 SECRET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
         r"(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*['\"]?([A-Za-z0-9_.\-]{6,})",
@@ -67,7 +79,8 @@ SECRET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bsk_test_[A-Za-z0-9]{5,}\b"),
     re.compile(r"\bpk_live_[A-Za-z0-9]{5,}\b"),
     re.compile(r"\bpk_test_[A-Za-z0-9]{5,}\b"),
-    re.compile(r"\b[A-Za-z0-9]{24,}\b"),  # generic long opaque token
+    # Generic long opaque token - but exclude UUIDs
+    re.compile(r"(?!\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b)\b[A-Za-z0-9]{24,}\b", re.I),
 ]
 
 # --------------------------------------------------------------------------- #
@@ -127,12 +140,34 @@ def _detect_injection(text: str) -> list[str]:
     return found
 
 
+def _replace_injection(text: str, flags: list[str]) -> str:
+    """Replace injection patterns with a marker + hash, record flags."""
+    for pattern in INJECTION_PATTERNS:
+        if pattern.search(text):
+            # Compute a hash of the matched text for traceability
+            match = pattern.search(text)
+            if match:
+                matched_text = match.group(0)
+                h = hashlib.sha256(matched_text.encode()).hexdigest()[:12]
+                replacement = f"{INJECTION_MARKER}:{h}"
+                flags.append(f"prompt_injection:{pattern.pattern}:{h}")
+                text = pattern.sub(replacement, text)
+    return text
+
+
 def _scan_value(value: Any, flags: list[str]) -> Any:
     """Recursively scan and redact a JSON value, mutating *flags* in place."""
     if isinstance(value, str):
+        # Skip redaction for UUIDs (they are identifiers, not secrets)
+        if UUID_PATTERN.fullmatch(value):
+            return value
         injection = _detect_injection(value)
         flags.extend(injection)
-        return _apply_redaction(value, flags)
+        # Redact secrets/emails/phones
+        value = _apply_redaction(value, flags)
+        # Replace injection patterns with marker + hash
+        value = _replace_injection(value, flags)
+        return value
     if isinstance(value, dict):
         return {k: _scan_value(v, flags) for k, v in value.items()}
     if isinstance(value, list):
@@ -141,6 +176,31 @@ def _scan_value(value: Any, flags: list[str]) -> Any:
         return value
     # Non-JSON-serializable types (e.g. httpx.Client): convert to string.
     return str(value)
+
+
+# --------------------------------------------------------------------------- #
+# Tool result processing
+# --------------------------------------------------------------------------- #
+
+def process_tool_result(result: Any) -> tuple[Any, list[str]]:
+    """Process a tool result before returning it to a model.
+
+    Applies redaction (secrets, emails, phones) and replaces injection
+    patterns with a marker + hash. Returns the processed result and a list
+    of flags (injection hashes, redaction types).
+    """
+    flags: list[str] = []
+    processed = _scan_value(result, flags)
+    return processed, flags
+
+
+def sanitize_tool_result(result: Any) -> Any:
+    """Process a tool result and return only the sanitized data.
+
+    Convenience function that discards flags.
+    """
+    processed, _ = process_tool_result(result)
+    return processed
 
 
 # --------------------------------------------------------------------------- #

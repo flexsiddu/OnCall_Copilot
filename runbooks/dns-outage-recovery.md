@@ -8,6 +8,7 @@ Likely causes:
 - Core DNS service crash.
 - DNS resolver misconfiguration or upstream resolver outage.
 - Network partition isolating the internal resolver.
-Safe actions (may run automatically if severity allows): None.
+Safe actions (may run automatically if severity allows):
+None
 Needs approval: Every action; restarting core-dns, changing resolver configuration, rolling any service.
 Escalate to: On-call lead immediately (Critical); page the lead.

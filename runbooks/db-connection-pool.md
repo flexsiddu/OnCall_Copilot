@@ -9,6 +9,7 @@ Likely causes:
 - Connection leak introduced by the latest deploy (connections acquired but never released).
 - Insufficient pool size after a traffic increase.
 - Slow queries holding connections longer than the pool timeout.
-Safe actions (may run automatically if severity allows): Restart a single api service instance (rolling) to shed leaked connections.
+Safe actions (may run automatically if severity allows):
+restart_instance
 Needs approval: Full rolling restart of all api pods, connection pool configuration changes, code rollback.
 Escalate to: Database on-call engineer; on-call lead if the pool stays saturated.

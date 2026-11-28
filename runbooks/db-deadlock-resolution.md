@@ -10,6 +10,7 @@ Likely causes:
 - Unindexed concurrent queries (table scans holding row locks).
 - Conflicting transaction ordering.
 - A missing index introduced by a schema change.
-Safe actions (may run automatically if severity allows): None.
+Safe actions (may run automatically if severity allows):
+None
 Needs approval: Creating indexes, changing query patterns, terminating long-running transactions.
 Escalate to: Database on-call engineer; default on-call lead if the database engineers are unavailable.

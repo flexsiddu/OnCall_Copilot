@@ -8,6 +8,10 @@ directly.
 
 Every allowed call is logged to the append-only JSONL audit log with
 ``trace_id``, agent, tool, inputs, outputs and latency, after redaction.
+
+Tool results are processed by the Input Guard before being returned to the
+calling agent: secrets are redacted, injection patterns are replaced with
+a marker + hash.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .audit import AuditLogger
-from ..guard import redact_value
+from ..guard import process_tool_result, redact_value
 
 
 @dataclass
@@ -84,6 +88,10 @@ class ToolRegistry:
         without passing ``trace_id`` as a tool input; the agent filters the
         returned records itself to avoid a keyword collision with this
         parameter.
+
+        The tool output is processed by the Input Guard before being returned
+        to the agent: secrets are redacted, injection patterns are replaced
+        with a marker + hash. The original output is never seen by the model.
         """
         entry = self._entries.get(name)
         if entry is None:
@@ -116,9 +124,14 @@ class ToolRegistry:
         # Execute and audit.
         start = time.perf_counter()
         try:
-            outputs = entry.func(**{**inputs, "client": http_client} if http_client is not None else inputs)
+            raw_outputs = entry.func(**{**inputs, "client": http_client} if http_client is not None else inputs)
             latency_ms = (time.perf_counter() - start) * 1000.0
-            redacted_outputs = redact_value(outputs)
+
+            # Process outputs through the Input Guard before returning to agent
+            processed_outputs, flags = process_tool_result(raw_outputs)
+            redacted_outputs = redact_value(raw_outputs)
+
+            # Log the original (redacted) output for audit, but include flags
             self._audit.log(
                 trace_id=trace_id,
                 agent=agent,
@@ -128,8 +141,9 @@ class ToolRegistry:
                 latency_ms=latency_ms,
                 denied=False,
                 error=False,
+                guard_flags=flags,
             )
-            return outputs
+            return processed_outputs
         except Exception as exc:  # noqa: BLE001
             latency_ms = (time.perf_counter() - start) * 1000.0
             self._audit.log(

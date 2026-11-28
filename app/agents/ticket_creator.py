@@ -119,7 +119,8 @@ class TicketCreatorAgent:
                 return summary[:200]
         except Exception:
             pass
-        return f"{severity} incident: {diagnosis.root_cause_category}"[:200]
+        # Deterministic fallback - never "{}"
+        return f"{severity}: {diagnosis.root_cause_category}"[:200]
 
     # ------------------------------------------------------------------ #
     # Public API

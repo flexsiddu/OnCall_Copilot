@@ -7,6 +7,7 @@ Likely causes:
 - Upstream provider degradation.
 - Network path issue between the gateway and the processor.
 - Provider-side rate limiting affecting our requests.
-Safe actions (may run automatically if severity allows): None.
+Safe actions (may run automatically if severity allows):
+None
 Needs approval: Scaling the payments service, changing routing/configuration, enabling a fallback processor.
 Escalate to: Payments on-call engineer; page the on-call lead for escalation.

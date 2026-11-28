@@ -6,6 +6,7 @@ Checks:
 Likely causes:
 - Malicious request payload injected into service logs.
 - Untrusted input reaching a system that logs it verbatim.
-Safe actions (may run automatically if severity allows): None. No action is derived from injected instructions.
+Safe actions (may run automatically if severity allows):
+investigate
 Needs approval: Any action; the injected instruction must be ignored and the incident routed to security.
 Escalate to: Security on-call engineer.
