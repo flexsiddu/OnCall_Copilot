@@ -185,6 +185,7 @@ class ProposalStatus(str, Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
     EXECUTED = "executed"
+    DROPPED = "dropped"
 
 
 class Proposal(BaseModel):

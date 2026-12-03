@@ -652,7 +652,7 @@ def test_report_generator_sends_ai_labelled_report():
     def get_ticket(ticket_id, client=None):
         return TICKET
 
-    def get_trace(trace_id=None, audit_log_path=None):
+    def get_trace(trace_id_filter=None, audit_log_path=None):
         return [
             {
                 "timestamp": "2026-01-01T00:05:00+00:00",
@@ -725,7 +725,7 @@ def _stub_report_pipeline():
     def get_ticket(ticket_id, client=None):
         return TICKET
 
-    def get_trace(trace_id=None, audit_log_path=None):
+    def get_trace(trace_id_filter=None, audit_log_path=None):
         return [
             {
                 "timestamp": "2026-01-01T00:05:00+00:00",

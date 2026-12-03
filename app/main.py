@@ -9,10 +9,15 @@ Generator. Run with:
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+# Load .env file for environment variables (NVIDIA_API_KEY, etc.)
+from dotenv import load_dotenv
+load_dotenv()
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from . import mock_env
@@ -25,6 +30,40 @@ from .pipeline import Pipeline
 from .schemas import Severity, TicketCreate, TicketStatus
 from .tools.actions import execute_action
 from .llm import get_global_rate_limiter
+
+
+class AlertRateLimiter:
+    """Token bucket rate limiter for /alerts endpoint per client IP."""
+
+    def __init__(
+        self,
+        max_requests_per_minute: int = 30,
+        burst_allowance: int = 5,
+    ) -> None:
+        self.max_requests_per_minute = max_requests_per_minute
+        self.burst_allowance = burst_allowance
+        self._buckets: dict[str, tuple[float, float]] = {}  # ip -> (tokens, last_refill)
+
+    def _refill(self, ip: str) -> float:
+        now = time.monotonic()
+        tokens, last_refill = self._buckets.get(ip, (float(self.burst_allowance), now))
+        elapsed = now - last_refill
+        refill_rate = self.max_requests_per_minute / 60.0
+        tokens = min(self.burst_allowance, tokens + elapsed * refill_rate)
+        self._buckets[ip] = (tokens, now)
+        return tokens
+
+    def acquire(self, ip: str) -> bool:
+        """Try to acquire a token for the given IP. Returns True if allowed."""
+        tokens = self._refill(ip)
+        if tokens >= 1.0:
+            self._buckets[ip] = (tokens - 1.0, self._buckets[ip][1])
+            return True
+        return False
+
+
+# Global rate limiter for /alerts endpoint
+_alerts_rate_limiter: AlertRateLimiter | None = None
 
 
 class ApproveRequest(BaseModel):
@@ -121,6 +160,13 @@ def create_app(
     # Load approver keys from environment
     approver_keys = _load_approver_keys()
 
+    # Initialize per-IP rate limiter for /alerts endpoint
+    global _alerts_rate_limiter
+    _alerts_rate_limiter = AlertRateLimiter(
+        max_requests_per_minute=30,
+        burst_allowance=5,
+    )
+
     # ------------------------------------------------------------------ #
     # Pipeline
     # ------------------------------------------------------------------ #
@@ -182,12 +228,25 @@ def create_app(
         }
 
     @app.post("/alerts", tags=["triage"])
-    async def post_alert(alert: dict[str, Any], scenario_id: str | None = Query(default=None)):
+    async def post_alert(
+        request: Request,
+        alert: dict[str, Any],
+        scenario_id: str | None = Query(default=None),
+    ):
         """Run the triage pipeline for an alert and return the ticket + trace_id.
 
-        Rate limited by global semaphore (max 10 concurrent).
+        Rate limited by global semaphore (max 10 concurrent) and per-IP rate limiter.
         """
-        global _alerts_semaphore
+        global _alerts_semaphore, _alerts_rate_limiter
+        
+        # Per-IP rate limiting
+        client_ip = request.client.host if request.client else "unknown"
+        if _alerts_rate_limiter and not _alerts_rate_limiter.acquire(client_ip):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded for {client_ip}. Max {_alerts_rate_limiter.max_requests_per_minute} requests/minute."
+            )
+        
         async with _alerts_semaphore:
             return pipeline.run(alert, scenario_id=scenario_id)
 
@@ -299,14 +358,6 @@ def create_app(
     return app
 
 
-# Create app lazily for testing; in production this runs at import time.
-# Tests should use the `client` fixture from conftest.py which calls create_app()
-# after setting up approver keys.
-try:
-    import os
-    if os.environ.get("APPROVER_KEY_ALEX"):
-        app = create_app()
-    else:
-        app = None  # type: ignore
-except Exception:
-    app = None  # type: ignore
+# App is created by the entry point (uvicorn) or by tests via create_app().
+# Do not create at import time to avoid environment dependencies.
+app = None  # type: ignore

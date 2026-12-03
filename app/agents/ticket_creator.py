@@ -91,34 +91,45 @@ class TicketCreatorAgent:
         return None
 
     # ------------------------------------------------------------------ #
-    # Summary (small model only)
+    # Summary (small model only) - FORCED TOOL CALL
     # ------------------------------------------------------------------ #
 
     def _generate_summary(
         self, trace_id: str, diagnosis: Diagnosis, severity: str
     ) -> str:
-        model = self.llm.model_for("ticket_summary")
-        prompt = (
-            "Write a one-line ticket summary (max 200 chars) for this incident.\n"
-            f"Severity: {severity}\n"
-            f"Root cause: {diagnosis.root_cause_category}\n"
-            f"Diagnosis: {diagnosis.summary}\n"
-            "Output ONLY the summary sentence, no extra text."
-        )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are the Ticket Creator. Write a one-line ticket summary "
+                    "(max 200 chars) for this incident. You MUST call the "
+                    "submit_ticket_summary tool with the summary."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Severity: {severity}\n"
+                    f"Root cause: {diagnosis.root_cause_category}\n"
+                    f"Diagnosis: {diagnosis.summary}\n"
+                    "Submit the summary via the submit_ticket_summary tool."
+                ),
+            },
+        ]
+        self.llm.set_agent_context(self.name)
         try:
-            call = self.llm.chat(
-                trace_id=trace_id,
-                messages=[{"role": "user", "content": prompt}],
-                tools=None,
-                model=model,
-                temperature=0.0,
-                max_tokens=80,
-            )
-            summary = (call.content or "").strip().strip('"')
-            if summary:
+            call = self.llm.submit_ticket_summary(trace_id=trace_id, messages=messages)
+            if not call.tool_calls:
+                raise ValueError("Model did not call submit_ticket_summary tool")
+            tc = call.tool_calls[0]
+            args = json.loads(tc.get("arguments", "{}"))
+            summary = (args.get("summary", "") or "").strip().strip('"')
+            if summary and summary != "{}":
                 return summary[:200]
         except Exception:
             pass
+        finally:
+            self.llm.clear_agent_context()
         # Deterministic fallback - never "{}"
         return f"{severity}: {diagnosis.root_cause_category}"[:200]
 

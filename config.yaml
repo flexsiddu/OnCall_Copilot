@@ -4,12 +4,15 @@
 # nim_base_url below. The API key comes from the NVIDIA_API_KEY env var.
 
 models:
-  primary: "meta/llama-3.3-70b-instruct"      # larger model for diagnosis
-  fallback: "meta/llama-3.1-8b-instruct"      # used after 2 failed retries
-  classifier: "meta/llama-3.1-8b-instruct"    # small, fast model
-  diagnosis: "meta/llama-3.3-70b-instruct"
-  ticket_summary: "meta/llama-3.1-8b-instruct"
-  report: "meta/llama-3.1-8b-instruct"
+  primary:        nvidia/nemotron-3.5-super-vl-120b-a12b
+  fallback:       nvidia/nemotron-3.5-lightning-30b-a3b
+  classifier:     nvidia/nemotron-3.5-lightning-30b-a3b
+  ticket_summary: nvidia/nemotron-3.5-lightning-30b-a3b
+  report:         nvidia/nemotron-3.5-lightning-30b-a3b
+  diagnosis:      nvidia/nemotron-3.5-super-vl-120b-a12b
+fallbacks:
+  diagnosis: [minimaxai/minimax-m3.1-flash]
+  default:   [minimaxai/minimax-m3.1-flash]
 
 nim:
   base_url: "https://integrate.api.nvidia.com/v1"
@@ -18,12 +21,20 @@ budgets:
   token_budget_per_incident: 20000
   max_tool_calls_per_incident: 6
 
+llm:
+  max_tokens: {classifier: 1000, ticket_summary: 800, report: 1200, diagnosis: 1500}
+  rate_limit_rpm: 30     # stay under the roughly 40 per minute free tier
+  retries: 2
+
 timeouts:
+  default: 30
   guard_seconds: 1
-  classifier_seconds: 5
-  diagnosis_seconds: 40
+  classifier_seconds: 15
+  diagnosis_per_call: 30
+  diagnosis_total: 45
   ticket_and_paging_seconds: 10
   llm_request_seconds: 30
+  alert_to_ticket_total: 60
   # Approval Gate (Phase 4); configurable so tests can use short values.
   approval_escalation_seconds: 600
   approval_unattended_seconds: 600

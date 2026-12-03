@@ -103,7 +103,8 @@ def test_429_then_fallback_succeeds(monkeypatch):
         messages=[{"role": "user", "content": "hello"}],
     )
     assert result.content == '{"ok": true}'
-    assert client._fault_inject_remaining == 0
+    # Fault injection is now per-trace
+    assert client._fault_inject_remaining.get("trace-429") == 0
 
 
 def test_token_budget_enforced():
@@ -143,6 +144,9 @@ def test_tokens_tracked_per_incident():
 def test_model_ids_come_from_config():
     """Model IDs are read from config.yaml, never hard-coded."""
     client = LLMClient()
-    assert client.model_for("primary") == "meta/llama-3.3-70b-instruct"
-    assert client.model_for("fallback") == "meta/llama-3.1-8b-instruct"
-    assert client.model_for("classifier") == "meta/llama-3.1-8b-instruct"
+    assert client.model_for("primary") == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert client.model_for("fallback") == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert client.model_for("classifier") == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert client.model_for("diagnosis") == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert client.model_for("ticket_summary") == "nvidia/nemotron-3.5-lightning-30b-a3b"
+    assert client.model_for("report") == "nvidia/nemotron-3.5-lightning-30b-a3b"

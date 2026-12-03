@@ -16,6 +16,12 @@ stub callable) so no network is required.
 
 Global rate limiting: approximately 30 model calls per minute with burst
 allowance.
+
+Forced tool calls are used for all structured outputs to ensure valid Pydantic
+models. Reasoning tokens are counted in the token budget.
+
+Model calls are audited with agent, model, prompt/completion/reasoning tokens,
+latency, and whether fallback was used.
 """
 
 from __future__ import annotations
@@ -31,6 +37,11 @@ import httpx
 import yaml
 from openai import APIStatusError, APITimeoutError, OpenAI
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+
+from .tools.audit import AuditLogger
+
+# Thread-local storage for current agent name
+_agent_context = threading.local()
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -80,7 +91,7 @@ class LLMEscalation(Exception):
 
 
 class TokenBudgetExceeded(LLMEscalation):
-    """Raised when the per-incident token budget is exhausted."""
+    """Raised when the per-incident token budget is exceeded."""
 
 
 class RateLimitExceeded(LLMEscalation):
@@ -101,6 +112,7 @@ class LLMCall:
     model: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_tokens: int = 0
     total_tokens: int = 0
 
 
@@ -186,6 +198,7 @@ class LLMClient:
         openai_client: OpenAI | None = None,
         complete_fn: Callable[..., Any] | None = None,
         rate_limiter: RateLimiter | None = None,
+        audit_logger: AuditLogger | None = None,
     ) -> None:
         self.config = _load_config(path=config_path)
         self.api_key = os.environ.get("NVIDIA_API_KEY", "")
@@ -195,14 +208,16 @@ class LLMClient:
         self.budget: int = int(
             self.config.get("budgets", {}).get("token_budget_per_incident", 20_000)
         )
+        self.max_tokens_config: dict[str, int] = self.config.get("llm", {}).get("max_tokens", {})
 
         # Per-incident token usage: trace_id -> total tokens.
         self._tokens: dict[str, int] = {}
 
-        # Fault injection: first N calls return HTTP 429.
-        self._fault_inject_remaining = int(
+        # Fault injection: first N calls per trace_id return HTTP 429.
+        self._fault_inject_total = int(
             os.environ.get("FAULT_INJECT_LLM_429", "0") or "0"
         )
+        self._fault_inject_remaining: dict[str, int] = {}
 
         # Injectable completion. When *complete_fn* is given it replaces the
         # real Nvidia NIM call (used by unit tests / stubs). Otherwise the
@@ -213,6 +228,29 @@ class LLMClient:
         # Rate limiter
         self._rate_limiter = rate_limiter or get_global_rate_limiter()
 
+        # Audit logger for model calls
+        self._audit_logger = audit_logger or AuditLogger("audit.jsonl")
+
+        # Print config at startup
+        self._print_config()
+
+    def _print_config(self) -> None:
+        """Print the loaded configuration for verification."""
+        print("=" * 60)
+        print("LLM CLIENT CONFIGURATION")
+        print("=" * 60)
+        print(f"Primary model: {self.model_for('primary')}")
+        print(f"Fallback model: {self.model_for('fallback')}")
+        print(f"Classifier model: {self.model_for('classifier')}")
+        print(f"Diagnosis model: {self.model_for('diagnosis')}")
+        print(f"Ticket summary model: {self.model_for('ticket_summary')}")
+        print(f"Report model: {self.model_for('report')}")
+        print(f"Token budget: {self.budget}")
+        print(f"Max tokens per role: {self.max_tokens_config}")
+        print(f"NIM base URL: {self.base_url}")
+        print(f"Rate limit: 30 RPM, burst 5")
+        print("=" * 60)
+
     # ------------------------------------------------------------------ #
     # Configuration helpers
     # ------------------------------------------------------------------ #
@@ -220,6 +258,16 @@ class LLMClient:
     def model_for(self, role: str) -> str:
         """Return the configured model ID for *role* (never hard-coded)."""
         return self.models.get(role, "")
+
+    def max_tokens_for(self, role: str) -> int:
+        """Return the configured max_tokens for *role* (with defaults)."""
+        defaults = {
+            "classifier": 1000,
+            "ticket_summary": 800,
+            "report": 1200,
+            "diagnosis": 1500,
+        }
+        return self.max_tokens_config.get(role, defaults.get(role, 1000))
 
     # ------------------------------------------------------------------ #
     # Token budget
@@ -246,10 +294,14 @@ class LLMClient:
     # Fault injection
     # ------------------------------------------------------------------ #
 
-    def _maybe_fault_inject(self) -> None:
-        """If fault injection is active, consume one call and raise HTTP 429."""
-        if self._fault_inject_remaining > 0:
-            self._fault_inject_remaining -= 1
+    def _maybe_fault_inject(self, trace_id: str) -> None:
+        """If fault injection is active for this trace, consume one call and raise HTTP 429."""
+        # Initialize remaining counter for this trace if not already done
+        if trace_id not in self._fault_inject_remaining:
+            self._fault_inject_remaining[trace_id] = self._fault_inject_total
+
+        if self._fault_inject_remaining[trace_id] > 0:
+            self._fault_inject_remaining[trace_id] -= 1
             response = httpx.Response(
                 429,
                 request=httpx.Request("POST", "https://api.nvidia.com/v1/chat/completions"),
@@ -306,11 +358,12 @@ class LLMClient:
         trace_id: str,
     ) -> LLMCall:
         """One completion attempt, including fault injection."""
-        self._maybe_fault_inject()
+        self._maybe_fault_inject(trace_id)
         # Acquire rate limiter token
         if not self._rate_limiter.acquire(blocking=True, timeout=30.0):
             raise RateLimitExceeded("Global rate limit exceeded for model calls")
         try:
+            start_time = time.perf_counter()
             response = self._raw_complete(
                 model=model,
                 messages=messages,
@@ -321,7 +374,45 @@ class LLMClient:
         finally:
             # Rate limiter token is consumed on acquire, not released
             pass
-        return self._parse_response(response)
+        call = self._parse_response(response)
+        latency_ms = (time.perf_counter() - start_time) * 1000
+
+        # Log model call to audit
+        self._audit_logger.log_model_call(
+            trace_id=trace_id,
+            agent=self._get_agent_name(),
+            model=call.model,
+            prompt_tokens=call.prompt_tokens,
+            completion_tokens=call.completion_tokens,
+            reasoning_tokens=call.reasoning_tokens,
+            total_tokens=call.total_tokens,
+            latency_ms=latency_ms,
+            fallback_used=False,
+            prompt_preview=str(messages[-1])[:200] if messages else "",
+            completion_preview=call.content[:200] if call.content else "",
+        )
+        return call
+
+    def _get_agent_name(self) -> str:
+        """Get the current agent name from thread-local context.
+
+        Agents should set this via `set_agent_context()` before making LLM calls.
+        """
+        return getattr(_agent_context, "agent_name", "Unknown Agent")
+
+    @staticmethod
+    def set_agent_context(agent_name: str) -> None:
+        """Set the current agent name for audit logging.
+
+        Call this before making LLM calls from an agent.
+        """
+        _agent_context.agent_name = agent_name
+
+    @staticmethod
+    def clear_agent_context() -> None:
+        """Clear the agent context."""
+        if hasattr(_agent_context, "agent_name"):
+            del _agent_context.agent_name
 
     @staticmethod
     def _parse_response(response: Any) -> LLMCall:
@@ -340,13 +431,33 @@ class LLMClient:
                 )
 
         usage = getattr(response, "usage", None)
+        reasoning_tokens = 0
+        if usage:
+            # NVIDIA NIM returns reasoning_tokens in usage for reasoning models
+            reasoning_tokens = getattr(usage, "reasoning_tokens", 0) or 0
+            # Some APIs include it in completion_tokens_details
+            if hasattr(usage, "completion_tokens_details"):
+                details = getattr(usage, "completion_tokens_details", {})
+                if isinstance(details, dict):
+                    reasoning_tokens = details.get("reasoning_tokens", reasoning_tokens)
+
+        total_tokens = getattr(usage, "total_tokens", 0) if usage else 0
+        # Ensure total includes reasoning tokens
+        if total_tokens == 0 and usage:
+            total_tokens = (
+                getattr(usage, "prompt_tokens", 0)
+                + getattr(usage, "completion_tokens", 0)
+                + reasoning_tokens
+            )
+
         return LLMCall(
             content=getattr(message, "content", None),
             tool_calls=tool_calls,
             model=getattr(response, "model", ""),
             prompt_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
             completion_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
-            total_tokens=getattr(usage, "total_tokens", 0) if usage else 0,
+            reasoning_tokens=reasoning_tokens,
+            total_tokens=total_tokens,
         )
 
     def _call_with_retries(
@@ -377,7 +488,7 @@ class LLMClient:
                 )
 
     # ------------------------------------------------------------------ #
-    # Public API
+    # Public API - Generic chat
     # ------------------------------------------------------------------ #
 
     def chat(
@@ -402,8 +513,18 @@ class LLMClient:
         fallback = self.model_for("fallback")
 
         self._check_budget(trace_id)
+        # Pre-call budget check: estimate max tokens this call could use
+        # We use max_tokens as the upper bound for completion tokens
+        # plus a rough estimate for prompt tokens
+        estimated_max_tokens = max_tokens + 500  # prompt + reasoning buffer
+        if self.tokens_used(trace_id) + estimated_max_tokens > self.budget:
+            raise TokenBudgetExceeded(
+                f"estimated tokens ({estimated_max_tokens}) would exceed "
+                f"budget ({self.budget}) for trace {trace_id}"
+            )
 
         last_error: Exception | None = None
+        fallback_used = False
         try:
             result = self._call_with_retries(
                 model=model,
@@ -431,6 +552,7 @@ class LLMClient:
                         trace_id=trace_id,
                         max_attempts=MAX_FALLBACK_ATTEMPTS,
                     )
+                    fallback_used = True
                 except Exception as exc2:  # noqa: BLE001
                     raise LLMEscalation(
                         f"primary model {model!r} and fallback {fallback!r} both "
@@ -443,3 +565,197 @@ class LLMClient:
 
         self._add_tokens(trace_id, result)
         return result
+
+    # ------------------------------------------------------------------ #
+    # Public API - Forced tool calls for structured output
+    # ------------------------------------------------------------------ #
+
+    def _chat_with_forced_tool(
+        self,
+        trace_id: str,
+        messages: list[dict[str, Any]],
+        tool_name: str,
+        tool_schema: dict[str, Any],
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> LLMCall:
+        """Force the model to call a specific tool for structured output.
+
+        The tool must be called exactly once. If the model doesn't call it,
+        we raise an escalation.
+        """
+        if max_tokens is None:
+            # Determine role from tool name for max_tokens config
+            role_map = {
+                "submit_classification": "classifier",
+                "submit_diagnosis": "diagnosis",
+                "submit_ticket_summary": "ticket_summary",
+                "submit_report": "report",
+            }
+            role = role_map.get(tool_name, "diagnosis")
+            max_tokens = self.max_tokens_for(role)
+
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": tool_name,
+                "description": f"Submit {tool_name.replace('submit_', '')} as a structured tool call",
+                "parameters": tool_schema,
+            },
+        }]
+        # Force the specific tool
+        tool_choice = {"type": "function", "function": {"name": tool_name}}
+
+        self._check_budget(trace_id)
+        # Pre-call budget check: estimate max tokens this call could use
+        estimated_max_tokens = max_tokens + 500  # prompt + reasoning buffer
+        if self.tokens_used(trace_id) + estimated_max_tokens > self.budget:
+            raise TokenBudgetExceeded(
+                f"estimated tokens ({estimated_max_tokens}) would exceed "
+                f"budget ({self.budget}) for trace {trace_id}"
+            )
+        if not self._rate_limiter.acquire(blocking=True, timeout=30.0):
+            raise RateLimitExceeded("Global rate limit exceeded for model calls")
+
+        model = model or self.model_for("primary")
+        fallback = self.model_for("fallback")
+
+        last_error: Exception | None = None
+        fallback_used = False
+        try:
+            if self._complete_fn is not None:
+                # For stubbed tests
+                response = self._complete_fn(
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                )
+            else:
+                response = self._call_with_retries(
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    temperature=0.0,
+                    max_tokens=max_tokens,
+                    trace_id=trace_id,
+                    max_attempts=MAX_PRIMARY_ATTEMPTS,
+                )
+        except TokenBudgetExceeded:
+            raise
+        except RateLimitExceeded:
+            raise
+        except Exception as exc:
+            last_error = exc
+            if fallback and fallback != model:
+                try:
+                    response = self._call_with_retries(
+                        model=fallback,
+                        messages=messages,
+                        tools=tools,
+                        temperature=0.0,
+                        max_tokens=max_tokens,
+                        trace_id=trace_id,
+                        max_attempts=MAX_FALLBACK_ATTEMPTS,
+                    )
+                    fallback_used = True
+                except Exception as exc2:
+                    raise LLMEscalation(
+                        f"primary model {model!r} and fallback {fallback!r} both "
+                        f"failed; last error: {exc2}"
+                    ) from exc2
+            else:
+                raise LLMEscalation(
+                    f"primary model {model!r} failed and no fallback configured: {last_error}"
+                ) from last_error
+
+        self._add_tokens(trace_id, response)
+        return response
+
+    def submit_classification(
+        self,
+        trace_id: str,
+        messages: list[dict[str, Any]],
+    ) -> LLMCall:
+        """Force the model to call submit_classification tool."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "severity": {"type": "string", "enum": ["Low", "Medium", "High", "Critical"]},
+                "blast_radius": {"type": "string", "minLength": 1, "maxLength": 100},
+                "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "reasoning": {"type": "string", "minLength": 1, "maxLength": 300},
+            },
+            "required": ["severity", "blast_radius", "confidence", "reasoning"],
+            "additionalProperties": False,
+        }
+        return self._chat_with_forced_tool(trace_id, messages, "submit_classification", schema)
+
+    def submit_diagnosis(
+        self,
+        trace_id: str,
+        messages: list[dict[str, Any]],
+    ) -> LLMCall:
+        """Force the model to call submit_diagnosis tool."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "root_cause_category": {"type": "string", "minLength": 1, "maxLength": 100},
+                "summary": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "runbook_id": {"type": "string", "minLength": 1, "maxLength": 100},
+                "proposed_actions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action_type": {"type": "string", "minLength": 1, "maxLength": 100},
+                            "target": {"type": "string", "minLength": 1, "maxLength": 100},
+                            "runbook_id": {"type": "string", "minLength": 1, "maxLength": 100},
+                            "risk_note": {"type": "string", "maxLength": 500},
+                            "status": {"type": "string", "enum": ["pending", "approved", "rejected", "executed"]},
+                        },
+                        "required": ["action_type", "target", "runbook_id"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["root_cause_category", "summary", "confidence", "evidence", "runbook_id", "proposed_actions"],
+            "additionalProperties": False,
+        }
+        return self._chat_with_forced_tool(trace_id, messages, "submit_diagnosis", schema)
+
+    def submit_ticket_summary(
+        self,
+        trace_id: str,
+        messages: list[dict[str, Any]],
+    ) -> LLMCall:
+        """Force the model to call submit_ticket_summary tool."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "minLength": 1, "maxLength": 200},
+            },
+            "required": ["summary"],
+            "additionalProperties": False,
+        }
+        return self._chat_with_forced_tool(trace_id, messages, "submit_ticket_summary", schema)
+
+    def submit_report(
+        self,
+        trace_id: str,
+        messages: list[dict[str, Any]],
+    ) -> LLMCall:
+        """Force the model to call submit_report tool."""
+        schema = {
+            "type": "object",
+            "properties": {
+                "root_cause": {"type": "string", "minLength": 1, "maxLength": 1000},
+            },
+            "required": ["root_cause"],
+            "additionalProperties": False,
+        }
+        return self._chat_with_forced_tool(trace_id, messages, "submit_report", schema)

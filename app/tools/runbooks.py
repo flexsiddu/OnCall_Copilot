@@ -10,16 +10,41 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_RUNBOOKS_DIR = ROOT / "runbooks"
+
+
+def _resolve_safe_path(requested_path: Path, base_dir: Path) -> Path:
+    """Resolve *requested_path* and ensure it's within *base_dir*."""
+    # Resolve both paths to absolute paths
+    requested_resolved = requested_path.resolve()
+    base_resolved = base_dir.resolve()
+
+    # Check if requested path is within base directory
+    try:
+        requested_resolved.relative_to(base_resolved)
+    except ValueError:
+        # Path traversal attempt - path is outside base directory
+        raise PermissionError(
+            f"Path {requested_path} is outside allowed directory {base_dir}"
+        )
+    return requested_resolved
 
 
 def search_runbooks(
     query: str,
     runbooks_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Search runbooks for keywords from *query*, ranked by match count."""
+    """Search runbooks for keywords from *query*, ranked by match count.
+
+    Path traversal protection: *runbooks_dir* is validated to be within
+    the default runbooks directory.
+    """
     if runbooks_dir is None:
-        runbooks_dir = ROOT / "runbooks"
+        runbooks_dir = DEFAULT_RUNBOOKS_DIR
     runbooks_dir = Path(runbooks_dir)
+
+    # Validate path is within allowed directory
+    runbooks_dir = _resolve_safe_path(runbooks_dir, DEFAULT_RUNBOOKS_DIR)
 
     keywords = [w.lower() for w in query.split() if len(w) > 2]
     results: list[dict[str, Any]] = []

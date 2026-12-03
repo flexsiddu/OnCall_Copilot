@@ -102,15 +102,9 @@ class ReportGeneratorAgent:
             trace_id or ticket_id, REPORT_GENERATOR, "get_ticket", ticket_id=ticket_id
         )
         trace_id = trace_id or ticket.get("trace_id", "")
-        # get_trace is called without a trace_id tool input (that keyword would
-        # collide with the registry's audit trace_id parameter); filter here.
-        trace_all = self.registry.call(
-            trace_id, REPORT_GENERATOR, "get_trace"
-        )
-        trace = (
-            [r for r in trace_all if r.get("trace_id") == trace_id]
-            if trace_id
-            else trace_all
+        # get_trace now uses trace_id_filter parameter to avoid collision with registry's trace_id
+        trace = self.registry.call(
+            trace_id, REPORT_GENERATOR, "get_trace", trace_id_filter=trace_id
         )
 
         diagnosis = ticket.get("diagnosis") or {}
@@ -118,34 +112,41 @@ class ReportGeneratorAgent:
         created = _parse_instant(ticket.get("created_at"))
         updated = _parse_instant(ticket.get("updated_at") or ticket.get("created_at"))
 
-        # One small-model call to draft a narrative root cause, with a safe
-        # fallback so a model failure never drops the report.
+        # One small-model call to draft a narrative root cause via FORCED TOOL CALL,
+        # with a safe fallback so a model failure never drops the report.
         root_cause = str(diagnosis.get("summary") or diagnosis.get("root_cause_category") or "unclear")
+        self.llm.set_agent_context(self.name)
         try:
-            model = self.llm.model_for("report")
-            call = self.llm.chat(
-                trace_id=trace_id,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": (
-                            "Write a one-sentence root-cause statement (max 1000 chars) "
-                            "for this incident. Output ONLY the sentence.\n"
-                            f"Root cause category: {diagnosis.get('root_cause_category', '')}\n"
-                            f"Diagnosis: {diagnosis.get('summary', '')}\n"
-                        ),
-                    }
-                ],
-                tools=None,
-                model=model,
-                temperature=0.0,
-                max_tokens=150,
-            )
-            drafted = (call.content or "").strip().strip('"')
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the Report Generator. Write a one-sentence root-cause "
+                        "statement (max 1000 chars) for this incident. You MUST call the "
+                        "submit_report tool with the root cause."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Root cause category: {diagnosis.get('root_cause_category', '')}\n"
+                        f"Diagnosis: {diagnosis.get('summary', '')}\n"
+                        "Submit the root cause via the submit_report tool."
+                    ),
+                },
+            ]
+            call = self.llm.submit_report(trace_id=trace_id, messages=messages)
+            if not call.tool_calls:
+                raise ValueError("Model did not call submit_report tool")
+            tc = call.tool_calls[0]
+            args = json.loads(tc.get("arguments", "{}"))
+            drafted = (args.get("root_cause", "") or "").strip().strip('"')
             if drafted:
                 root_cause = drafted[:1000]
         except Exception:
             pass  # fall back to the diagnosis summary
+        finally:
+            self.llm.clear_agent_context()
 
         resolution_time = ""
         if created and updated:

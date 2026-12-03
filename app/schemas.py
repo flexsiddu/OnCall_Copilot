@@ -103,7 +103,7 @@ class Classification(BaseModel):
 class ActionProposal(BaseModel):
     """A remediation action proposed by the Diagnosis Agent."""
 
-    action_type: str = Field(..., min_length=1, max_length=100)
+    action_type: ActionType
     target: str = Field(..., min_length=1, max_length=100)
     runbook_id: str = Field(..., min_length=1, max_length=100)
     risk_note: str = Field(..., max_length=500)

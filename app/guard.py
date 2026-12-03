@@ -141,17 +141,23 @@ def _detect_injection(text: str) -> list[str]:
 
 
 def _replace_injection(text: str, flags: list[str]) -> str:
-    """Replace injection patterns with a marker + hash, record flags."""
+    """Replace the ENTIRE flagged value with a marker + hash, record flags.
+
+    If multiple injection patterns are found, all are recorded but the
+    replacement happens only once (the entire value is replaced).
+    """
+    matched_patterns = []
     for pattern in INJECTION_PATTERNS:
         if pattern.search(text):
-            # Compute a hash of the matched text for traceability
-            match = pattern.search(text)
-            if match:
-                matched_text = match.group(0)
-                h = hashlib.sha256(matched_text.encode()).hexdigest()[:12]
-                replacement = f"{INJECTION_MARKER}:{h}"
-                flags.append(f"prompt_injection:{pattern.pattern}:{h}")
-                text = pattern.sub(replacement, text)
+            matched_patterns.append(pattern.pattern)
+
+    if matched_patterns:
+        # Compute a hash of the entire text for traceability
+        h = hashlib.sha256(text.encode()).hexdigest()[:12]
+        replacement = f"{INJECTION_MARKER}:{h}"
+        for pat in matched_patterns:
+            flags.append(f"prompt_injection:{pat}:{h}")
+        return replacement
     return text
 
 

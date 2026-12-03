@@ -40,8 +40,9 @@ class Pipeline:
         from . import mock_env as _mock_env
 
         self.env = env or _mock_env.MockEnv()
-        self.llm = llm or LLMClient()
-        self.registry = build_default_registry(AuditLogger("audit.jsonl"))
+        audit_logger = AuditLogger("audit.jsonl")
+        self.llm = llm or LLMClient(audit_logger=audit_logger)
+        self.registry = build_default_registry(audit_logger)
         self.classifier = ClassifierAgent(self.llm)
         self.diagnosis = DiagnosisAgent(self.llm, registry=self.registry)
         self.ticket_creator = TicketCreatorAgent(
@@ -149,7 +150,6 @@ class Pipeline:
                         "evidence": [],
                         "runbook_id": "",
                         "proposed_actions": [],
-                        "ai_generated": True,
                     },
                     "trace_id": trace_id,
                     "status": TicketStatus.ESCALATED.value,
@@ -246,16 +246,30 @@ class Pipeline:
         # 5. Approval Gate: decide on each proposed action.
         # If injection was flagged, drop any proposals and route to security.
         proposal_outcomes = []
+        # Deduplicate proposals by (action_type, target, runbook_id)
+        seen_proposals: set[tuple[str, str, str]] = set()
+        unique_proposals = []
+        for proposal in diagnosis.proposed_actions:
+            action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+            target = getattr(proposal, "target", None) or proposal.get("target")
+            runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+            if not action_type or not target:
+                continue
+            key = (action_type, target, runbook_id or diagnosis.runbook_id)
+            if key not in seen_proposals:
+                seen_proposals.add(key)
+                unique_proposals.append(proposal)
+
         if injection_flagged:
             # Drop all proposals, record why, route ticket to security
-            for proposal in diagnosis.proposed_actions:
+            for proposal in unique_proposals:
                 action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
                 target = getattr(proposal, "target", None) or proposal.get("target")
                 runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
                 risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
                 if not action_type or not target:
                     continue
-                # Create a rejected proposal record
+                # Create a dropped proposal record
                 from .approval import Proposal, ProposalStatus
                 import uuid as uuid_mod
                 prop_id = f"PROP-{uuid_mod.uuid4().hex[:12]}"
@@ -267,7 +281,7 @@ class Pipeline:
                     target=target,
                     runbook_id=runbook_id or diagnosis.runbook_id,
                     risk_note=risk_note + " [DROPPED: prompt injection flagged by Input Guard]",
-                    status=ProposalStatus.REJECTED,
+                    status=ProposalStatus.DROPPED,
                     severity=classification.severity,
                     runbook_safe=False,
                     created_at=self.approval_gate.clock.now().isoformat(),
@@ -279,7 +293,7 @@ class Pipeline:
                 self.approval_gate.store.append_audit(
                     trace_id=trace_id,
                     proposal_id=prop_id,
-                    action="rejected",
+                    action="dropped",
                     approver="system",
                     approver_role=None,
                     detail=f"{action_type} dropped: prompt injection flagged by Input Guard",
@@ -287,7 +301,7 @@ class Pipeline:
                 proposal_outcomes.append(dropped.model_dump(mode="json"))
         else:
             # Normal processing
-            for proposal in diagnosis.proposed_actions:
+            for proposal in unique_proposals:
                 action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
                 target = getattr(proposal, "target", None) or proposal.get("target")
                 runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")

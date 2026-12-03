@@ -4,6 +4,7 @@ Investigates an alert with read-only tools in a tool-calling loop:
 at most 6 tool calls and the per-incident token budget. Follows the
 matching runbook, cites its id, and outputs a validated :class:`Diagnosis`
 along with action proposals made through the ``propose_action`` tool.
+Uses a FORCED tool call (submit_diagnosis) for the final structured output.
 """
 
 from __future__ import annotations
@@ -91,7 +92,11 @@ _DIAGNOSIS_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action_type": {"type": "string", "description": "Type of action (e.g. restart_instance)."},
+                    "action_type": {
+                        "type": "string",
+                        "description": "Type of action (e.g. restart_instance). Must be one of the allowed action types.",
+                        "enum": ["restart_instance", "clear_cache", "rotate_logs", "archive_logs", "rollback", "scale_up", "scale_down", "redact_logs", "investigate", "create_index", "terminate_query", "change_config", "enable_fallback", "restart_service"]
+                    },
                     "target": {"type": "string", "description": "Target of the action (e.g. api-1)."},
                     "runbook_id": {"type": "string", "description": "Runbook id the action comes from."},
                     "risk_note": {"type": "string", "description": "Risk note for the proposal."},
@@ -121,14 +126,7 @@ def _system_prompt(runbook: dict[str, Any] | None) -> str:
         + "\nFollow the matching runbook's checks. Cite the runbook id in your diagnosis.\n"
         "Available tools: get_logs, get_metrics, get_recent_deploys, search_runbooks.\n"
         "When you have enough evidence, propose remediation actions using the propose_action tool.\n"
-        "When finished, output a final JSON diagnosis with these fields:\n"
-        "- root_cause_category: short category (max 100 chars)\n"
-        "- summary: short summary (max 1000 chars)\n"
-        "- confidence: float 0 to 1\n"
-        "- evidence: list of strings referencing logs or metrics\n"
-        "- runbook_id: the runbook id you followed\n"
-        "- proposed_actions: will be captured from your propose_action tool calls\n"
-        "Output ONLY the JSON object as your final message (no markdown fences)."
+        "When finished, you MUST call the submit_diagnosis tool with the final diagnosis."
     )
 
 
@@ -203,110 +201,129 @@ class DiagnosisAgent:
             },
         ]
 
+        self.llm.set_agent_context(self.name)
+
         proposals: list[dict[str, Any]] = []
+        seen_proposals: set[tuple[str, str, str]] = set()
         tool_call_count = 0
-        final_content: str | None = None
+        search_runbooks_called = False
 
-        # Check token budget before each call, pass remaining as max_tokens
-        while tool_call_count < self.max_tool_calls:
-            # Check token budget before making the call
-            remaining_budget = self.llm.budget - self.llm.tokens_used(trace_id)
-            if remaining_budget <= 0:
-                break
-            # Pass remaining budget as max_tokens (capped at reasonable value)
-            call_max_tokens = min(600, remaining_budget)
-
-            try:
-                call = self.llm.chat(
-                    trace_id=trace_id,
-                    messages=messages,
-                    tools=_DIAGNOSIS_TOOLS,
-                    model=model,
-                    temperature=0.0,
-                    max_tokens=call_max_tokens,
-                )
-            except llm_module.TokenBudgetExceeded:
-                break  # stop investigating; use whatever evidence we have
-
-            messages.append(_assistant_message(call))
-
-            if not call.tool_calls:
-                final_content = call.content
-                break
-
-            for tc in call.tool_calls:
-                # Stop BEFORE the (cap+1)th call - check at loop entry
-                if tool_call_count >= self.max_tool_calls:
+        try:
+            # Tool-calling loop for investigation
+            while tool_call_count < self.max_tool_calls:
+                # Check token budget before making the call
+                remaining_budget = self.llm.budget - self.llm.tokens_used(trace_id)
+                if remaining_budget <= 0:
                     break
-                name = tc["name"]
+                # Pass remaining budget as max_tokens (capped at reasonable value)
+                call_max_tokens = min(1500, remaining_budget)
+
                 try:
-                    args = json.loads(tc.get("arguments", "{}") or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                # Always bind scenario_id for monitoring tools that need it.
-                if name in ("get_logs", "get_metrics", "get_recent_deploys"):
-                    args.setdefault("scenario_id", scenario_id)
-                try:
-                    result = self.registry.call(
-                        trace_id, DIAGNOSIS_AGENT, name, **args
+                    call = self.llm.chat(
+                        trace_id=trace_id,
+                        messages=messages,
+                        tools=_DIAGNOSIS_TOOLS,
+                        model=self.llm.model_for("diagnosis"),
+                        temperature=0.0,
+                        max_tokens=call_max_tokens,
                     )
-                    if name == "propose_action":
-                        # Validate action_type against ActionType enum
-                        try:
-                            action_type = ActionType(args.get("action_type", ""))
-                            proposals.append({
-                                "action_type": action_type.value,
-                                "target": args.get("target", ""),
-                                "runbook_id": args.get("runbook_id", ""),
-                                "risk_note": args.get("risk_note", ""),
-                                "status": "pending",
-                            })
-                        except ValueError:
-                            # Unknown action type - reject
-                            pass
-                except Exception as exc:  # noqa: BLE001
-                    result = {"error": str(exc)}
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": json.dumps(result),
-                    }
-                )
-                tool_call_count += 1
+                except Exception as exc:  # TokenBudgetExceeded or RateLimitExceeded
+                    break  # stop investigating; use whatever evidence we have
 
-        if final_content is None:
-            # Hit the tool cap or budget without a final answer; use best effort.
-            final_content = messages[-1].get("content", "") if messages else "{}"
+                messages.append(_assistant_message(call))
 
-        try:
-            data = json.loads(_extract_json(final_content or "{}"))
-        except Exception:
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        # Ensure runbook_id is cited.
-        data.setdefault("runbook_id", runbook_id)
-        data.setdefault("proposed_actions", [])
-        # Merge in proposals gathered via the propose_action tool.
-        tool_proposals = data.pop("proposed_actions", None) or []
-        merged = list(tool_proposals)
-        for p in proposals:
-            # Validate action_type in merged proposals
-            try:
-                ActionType(p.get("action_type", ""))
-                merged.append(p)
-            except ValueError:
-                # Skip unknown action types
-                pass
-        data["proposed_actions"] = merged
+                if not call.tool_calls:
+                    break
 
-        try:
-            diagnosis = Diagnosis.model_validate(data)
-        except ValidationError as exc:
+                for tc in call.tool_calls:
+                    # Stop BEFORE the (cap+1)th call - check at loop entry
+                    if tool_call_count >= self.max_tool_calls:
+                        break
+                    name = tc["name"]
+                    try:
+                        args = json.loads(tc.get("arguments", "{}") or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    # Always bind scenario_id for monitoring tools that need it.
+                    if name in ("get_logs", "get_metrics", "get_recent_deploys"):
+                        args.setdefault("scenario_id", scenario_id)
+                    try:
+                        result = self.registry.call(
+                            trace_id, DIAGNOSIS_AGENT, name, **args
+                        )
+                        if name == "propose_action":
+                            # Validate action_type against ActionType enum
+                            try:
+                                action_type = ActionType(args.get("action_type", ""))
+                                key = (action_type.value, args.get("target", ""), args.get("runbook_id", ""))
+                                if key not in seen_proposals:
+                                    seen_proposals.add(key)
+                                    proposals.append({
+                                        "action_type": action_type.value,
+                                        "target": args.get("target", ""),
+                                        "runbook_id": args.get("runbook_id", ""),
+                                        "risk_note": args.get("risk_note", ""),
+                                        "status": "pending",
+                                    })
+                            except ValueError:
+                                # Unknown action type - reject
+                                pass
+                        if name == "search_runbooks":
+                            if search_runbooks_called:
+                                # Skip duplicate search_runbooks call to save tokens
+                                result = {"skipped": "duplicate search_runbooks call"}
+                            else:
+                                search_runbooks_called = True
+                    except Exception as exc:  # noqa: BLE001
+                        result = {"error": str(exc)}
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": json.dumps(result),
+                        }
+                    )
+                    tool_call_count += 1
+
+            # Now force the model to submit the diagnosis via forced tool call
+            messages.append({
+                "role": "user",
+                "content": (
+                    "You have finished investigating. Now submit your diagnosis by calling "
+                    "the submit_diagnosis tool with the structured diagnosis."
+                ),
+            })
+
+            call = self.llm.submit_diagnosis(trace_id=trace_id, messages=messages)
+            # Extract the tool call result
+            if not call.tool_calls:
+                raise ValueError("Model did not call submit_diagnosis tool")
+            tc = call.tool_calls[0]
+            args = json.loads(tc.get("arguments", "{}"))
+            # Ensure runbook_id is cited.
+            args.setdefault("runbook_id", runbook_id)
+            # Merge in proposals gathered via the propose_action tool.
+            tool_proposals = args.get("proposed_actions", []) or []
+            # Build seen set from tool proposals
+            seen = set()
+            for p in tool_proposals:
+                key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
+                seen.add(key)
+            # Add proposals from tool calls, deduplicating
+            for p in proposals:
+                key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
+                if key not in seen:
+                    seen.add(key)
+                    tool_proposals.append(p)
+            args["proposed_actions"] = tool_proposals
+
+            diagnosis = Diagnosis.model_validate(args)
+        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             raise AgentEscalation(
                 f"diagnosis output failed validation: {exc}"
             ) from exc
+        finally:
+            self.llm.clear_agent_context()
 
         return diagnosis
 

@@ -37,6 +37,14 @@ class _FakeToolCall:
     def __init__(self, call_id, name, arguments):
         self.id = call_id
         self.function = _FakeFunction(name, arguments)
+        # Store arguments as a dict for easy access
+        self.arguments = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    
+    def get(self, key, default=None):
+        """Mimic dict.get() for compatibility."""
+        if key == "arguments":
+            return self.arguments
+        return default
 
 
 class _FakeFunction:
@@ -58,10 +66,15 @@ class _FakeUsage:
 
 
 class _FakeResponse:
-    def __init__(self, content=None, tool_calls=None, model="stub", total_tokens=10):
+    def __init__(self, content=None, tool_calls=None, model="stub", total_tokens=10, reasoning_tokens=0):
         self.choices = [_FakeChoice(_FakeMessage(content, tool_calls))]
         self.model = model
         self.usage = _FakeUsage(total_tokens)
+        self.total_tokens = total_tokens
+        self.reasoning_tokens = reasoning_tokens
+        # Also expose tool_calls at top level for compatibility
+        self.tool_calls = tool_calls or []
+        self.content = content
 
 
 def _tool_call(call_id, name, arguments):
@@ -73,19 +86,30 @@ def _tool_call(call_id, name, arguments):
 # --------------------------------------------------------------------------- #
 
 class _StubLLM:
-    def __init__(self, responses):
-        self.responses = list(responses)
+    def __init__(self, chat_responses, forced_responses):
+        self.chat_responses = list(chat_responses)
+        self.forced_responses = list(forced_responses)
         self.calls = []
 
     def __call__(self, **kwargs):
         self.calls.append(kwargs)
-        if not self.responses:
+        # Check if this is a forced tool call (has tools parameter with a single submit_* tool)
+        # Regular chat calls pass multiple tools (search_runbooks, get_logs, etc.)
+        # Forced tool calls pass a single tool with name like "submit_diagnosis"
+        tools = kwargs.get("tools")
+        if tools and len(tools) == 1 and tools[0].get("function", {}).get("name", "").startswith("submit_"):
+            # This is a forced tool call - return the forced response
+            if self.forced_responses:
+                return self.forced_responses.pop(0)
             return _FakeResponse(content="{}")
-        return self.responses.pop(0)
+        # Regular chat completion
+        if not self.chat_responses:
+            return _FakeResponse(content="{}")
+        return self.chat_responses.pop(0)
 
 
-def _make_client(responses):
-    return LLMClient(complete_fn=_StubLLM(responses))
+def _make_client(chat_responses, forced_responses):
+    return LLMClient(complete_fn=_StubLLM(chat_responses, forced_responses))
 
 
 # --------------------------------------------------------------------------- #
@@ -133,11 +157,11 @@ def _audit_path():
     return path
 
 
-def _build_pipeline(responses, audit_path):
+def _build_pipeline(chat_responses, forced_responses, audit_path):
     """Build a Pipeline with a stub LLM and mocked HTTP-based tools."""
     import app.mock_env as mock_env_mod
 
-    client_llm = _make_client(responses)
+    client_llm = _make_client(chat_responses, forced_responses)
     env = mock_env_mod.MockEnv(db_path=":memory:")
     registry = build_default_registry(AuditLogger(audit_path))
     # Replace HTTP-backed tools with in-memory mocks.
@@ -165,25 +189,27 @@ def _cleanup(audit_path):
 
 def _classification_response():
     return _FakeResponse(
-        content=json.dumps({
+        tool_calls=[_tool_call("tc-class", "submit_classification", {
             "severity": "High",
             "blast_radius": "api service",
             "confidence": 0.9,
             "reasoning": "Too many DB connections after a deploy.",
-        })
+        })],
+        total_tokens=50
     )
 
 
 def _diagnosis_response():
     return _FakeResponse(
-        content=json.dumps({
+        tool_calls=[_tool_call("tc-diag", "submit_diagnosis", {
             "root_cause_category": "connection_leak_after_deploy",
             "summary": "Connection pool exhausted after deploy v1.4.2.",
             "confidence": 0.85,
             "evidence": ["pool at 93%", "connection leak suspected"],
             "runbook_id": "db-connection-pool",
             "proposed_actions": [],
-        })
+        })],
+        total_tokens=50
     )
 
 
@@ -195,6 +221,7 @@ def test_pipeline_returns_ticket_and_trace_id():
     """End-to-end: valid alert -> ticket with trace_id and runbook citation."""
     audit_path = _audit_path()
     pipeline = _build_pipeline(
+        [],  # no regular chat calls needed
         [_classification_response(), _diagnosis_response()], audit_path
     )
     try:
@@ -219,7 +246,10 @@ def test_pipeline_classifier_escalation():
     """Classifier output fails validation twice -> escalated ticket."""
     audit_path = _audit_path()
     invalid = _FakeResponse(content="not valid json")
-    pipeline = _build_pipeline([invalid, invalid], audit_path)
+    pipeline = _build_pipeline(
+        [],
+        [invalid, invalid], audit_path
+    )
     try:
         result = pipeline.run(
             {"service": "api", "message": "too many connections"},
@@ -237,6 +267,7 @@ def test_pipeline_diagnosis_escalation():
     audit_path = _audit_path()
     invalid = _FakeResponse(content="not valid diagnosis")
     pipeline = _build_pipeline(
+        [],
         [_classification_response(), invalid, invalid], audit_path
     )
     try:
