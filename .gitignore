@@ -49,7 +49,8 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
-
+evals/cases
+evals/results
 # Translations
 *.mo
 *.pot

@@ -11,4 +11,4 @@ Likely causes:
 Safe actions (may run automatically if severity allows):
 None
 Needs approval: Rollback of the faulty release, scaling, any configuration change.
-Escalate to: On-call lead immediately (Critical); page the lead.
+Escalate to: Backend on-call engineer; on-call lead immediately (Critical); page the lead.

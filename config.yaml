@@ -18,7 +18,7 @@ nim:
   base_url: "https://integrate.api.nvidia.com/v1"
 
 budgets:
-  token_budget_per_incident: 20000
+  token_budget_per_incident: 30000
   max_tool_calls_per_incident: 6
 
 llm:

@@ -11,4 +11,4 @@ Likely causes:
 Safe actions (may run automatically if severity allows):
 None
 Needs approval: Every action; restarting core-dns, changing resolver configuration, rolling any service.
-Escalate to: On-call lead immediately (Critical); page the lead.
+Escalate to: Infrastructure on-call engineer; on-call lead immediately (Critical); page the lead.

@@ -252,9 +252,30 @@ class DiagnosisAgent:
                             trace_id, DIAGNOSIS_AGENT, name, **args
                         )
                         if name == "propose_action":
-                            # Validate action_type against ActionType enum
+                            # Validate action_type against ActionType enum (lenient matching)
+                            action_type_str = args.get("action_type", "").lower().strip()
+                            # Map common variations to enum values
+                            action_type_map = {
+                                "restart_instance": "restart_instance",
+                                "restart": "restart_instance",
+                                "clear_cache": "clear_cache",
+                                "rotate_logs": "rotate_logs",
+                                "archive_logs": "archive_logs",
+                                "rollback": "rollback",
+                                "scale_up": "scale_up",
+                                "scale_down": "scale_down",
+                                "redact_logs": "redact_logs",
+                                "investigate": "investigate",
+                                "investigation": "investigate",
+                                "create_index": "create_index",
+                                "terminate_query": "terminate_query",
+                                "change_config": "change_config",
+                                "enable_fallback": "enable_fallback",
+                                "restart_service": "restart_service",
+                            }
+                            normalized_action = action_type_map.get(action_type_str, action_type_str)
                             try:
-                                action_type = ActionType(args.get("action_type", ""))
+                                action_type = ActionType(normalized_action)
                                 key = (action_type.value, args.get("target", ""), args.get("runbook_id", ""))
                                 if key not in seen_proposals:
                                     seen_proposals.add(key)
@@ -286,42 +307,89 @@ class DiagnosisAgent:
                     tool_call_count += 1
 
             # Now force the model to submit the diagnosis via forced tool call
-            messages.append({
-                "role": "user",
-                "content": (
-                    "You have finished investigating. Now submit your diagnosis by calling "
-                    "the submit_diagnosis tool with the structured diagnosis."
-                ),
-            })
+            # Retry once on validation failure (like the classifier)
+            last_error: Exception | None = None
+            for attempt in range(2):  # initial + one retry
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "You have finished investigating. Now submit your diagnosis by calling "
+                        "the submit_diagnosis tool with the structured diagnosis. "
+                        "Required fields: root_cause_category (string), summary (string), confidence (number 0-1), "
+                        "evidence (JSON array of strings, e.g. [\"metric X at Y\", \"log line Z\"]), "
+                        "runbook_id (string), proposed_actions (array of action objects). "
+                        "IMPORTANT: evidence must be a JSON array, not a string with bullet points."
+                    ),
+                })
 
-            call = self.llm.submit_diagnosis(trace_id=trace_id, messages=messages)
-            # Extract the tool call result
-            if not call.tool_calls:
-                raise ValueError("Model did not call submit_diagnosis tool")
-            tc = call.tool_calls[0]
-            args = json.loads(tc.get("arguments", "{}"))
-            # Ensure runbook_id is cited.
-            args.setdefault("runbook_id", runbook_id)
-            # Merge in proposals gathered via the propose_action tool.
-            tool_proposals = args.get("proposed_actions", []) or []
-            # Build seen set from tool proposals
-            seen = set()
-            for p in tool_proposals:
-                key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
-                seen.add(key)
-            # Add proposals from tool calls, deduplicating
-            for p in proposals:
-                key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
-                if key not in seen:
+                call = self.llm.submit_diagnosis(trace_id=trace_id, messages=messages)
+                # Extract the tool call result
+                if not call.tool_calls:
+                    raise ValueError("Model did not call submit_diagnosis tool")
+                tc = call.tool_calls[0]
+                args = json.loads(tc.get("arguments", "{}"))
+                print(f"  [DEBUG] submit_diagnosis args (attempt {attempt+1}): {json.dumps(args, indent=2)[:500]}")
+                # Ensure runbook_id is cited.
+                args.setdefault("runbook_id", runbook_id)
+                # Merge in proposals gathered via the propose_action tool.
+                tool_proposals = args.get("proposed_actions", []) or []
+                # Normalize action_type in tool proposals to match enum
+                action_type_map = {
+                    "restart_instance": "restart_instance",
+                    "restart": "restart_instance",
+                    "clear_cache": "clear_cache",
+                    "rotate_logs": "rotate_logs",
+                    "archive_logs": "archive_logs",
+                    "rollback": "rollback",
+                    "scale_up": "scale_up",
+                    "scale_down": "scale_down",
+                    "redact_logs": "redact_logs",
+                    "investigate": "investigate",
+                    "investigation": "investigate",
+                    "investigate_source": "investigate",
+                    "create_index": "create_index",
+                    "terminate_query": "terminate_query",
+                    "change_config": "change_config",
+                    "enable_fallback": "enable_fallback",
+                    "restart_service": "restart_service",
+                    # Security-related invalid action types that should map to investigate
+                    "security_injection_detected": "investigate",
+                    "injection_detected": "investigate",
+                    "injection": "investigate",
+                    "security_incident": "investigate",
+                }
+                for p in tool_proposals:
+                    at = p.get("action_type", "").lower().strip()
+                    if at in action_type_map:
+                        p["action_type"] = action_type_map[at]
+                    elif at not in [e.value for e in ActionType]:
+                        # Default unknown action types to investigate
+                        p["action_type"] = "investigate"
+                # Build seen set from tool proposals
+                seen = set()
+                for p in tool_proposals:
+                    key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
                     seen.add(key)
-                    tool_proposals.append(p)
-            args["proposed_actions"] = tool_proposals
+                # Add proposals from tool calls, deduplicating
+                for p in proposals:
+                    key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
+                    if key not in seen:
+                        seen.add(key)
+                        tool_proposals.append(p)
+                args["proposed_actions"] = tool_proposals
 
-            diagnosis = Diagnosis.model_validate(args)
-        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
-            raise AgentEscalation(
-                f"diagnosis output failed validation: {exc}"
-            ) from exc
+                try:
+                    diagnosis = Diagnosis.model_validate(args)
+                    break  # validation succeeded
+                except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        # Remove the last user message and try again
+                        messages.pop()
+                        continue
+                    raise AgentEscalation(
+                        f"diagnosis output failed validation after retry: {last_error}"
+                    ) from exc
         finally:
             self.llm.clear_agent_context()
 

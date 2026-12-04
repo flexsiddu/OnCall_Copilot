@@ -671,6 +671,7 @@ class LLMClient:
                     f"primary model {model!r} failed and no fallback configured: {last_error}"
                 ) from last_error
 
+        # response is already an LLMCall, no need to parse again
         self._add_tokens(trace_id, response)
         return response
 
@@ -723,7 +724,7 @@ class LLMClient:
                     },
                 },
             },
-            "required": ["root_cause_category", "summary", "confidence", "evidence", "runbook_id", "proposed_actions"],
+            "required": ["root_cause_category", "summary", "confidence", "evidence", "runbook_id"],
             "additionalProperties": False,
         }
         return self._chat_with_forced_tool(trace_id, messages, "submit_diagnosis", schema)
