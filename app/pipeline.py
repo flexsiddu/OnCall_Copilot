@@ -7,6 +7,7 @@ Every alert ends in a ticket or an escalation -- nothing is silently dropped.
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from typing import Any
 
 from fastapi import HTTPException
@@ -25,6 +26,7 @@ from .schemas import (
 from .tools import DIAGNOSIS_AGENT, TICKET_CREATOR, build_default_registry
 from .tools.audit import AuditLogger
 from .tools.actions import execute_action
+from .tracing import get_tracer, LangfuseTracer
 
 
 class Pipeline:
@@ -35,14 +37,21 @@ class Pipeline:
     lists it as safe) or is held pending for a human.
     """
 
-    def __init__(self, env=None, llm: LLMClient | None = None, approver_keys: ApproverKeyStore | None = None) -> None:
+    def __init__(
+        self,
+        env=None,
+        llm: LLMClient | None = None,
+        approver_keys: ApproverKeyStore | None = None,
+        tracer: Any | None = None,
+    ) -> None:
         # Lazy import to avoid a hard dependency on the mock env at import time.
         from . import mock_env as _mock_env
 
         self.env = env or _mock_env.MockEnv()
         audit_logger = AuditLogger("audit.jsonl")
-        self.llm = llm or LLMClient(audit_logger=audit_logger)
-        self.registry = build_default_registry(audit_logger)
+        self._tracer = tracer or get_tracer()
+        self.llm = llm or LLMClient(audit_logger=audit_logger, tracer=self._tracer)
+        self.registry = build_default_registry(audit_logger, tracer=self._tracer)
         self.classifier = ClassifierAgent(self.llm)
         self.diagnosis = DiagnosisAgent(self.llm, registry=self.registry)
         self.ticket_creator = TicketCreatorAgent(
@@ -183,142 +192,252 @@ class Pipeline:
         trace_id = str(uuid.uuid4())
         scenario_id = self._resolve_scenario_id(alert, scenario_id)
 
-        # 1. Input Guard (sanitize + redact before anything else).
-        guard_result = inspect(alert)
-        if guard_result.rejected:
-            raise HTTPException(status_code=400, detail=guard_result.reason)
-        sanitized_alert = guard_result.sanitized_alert
+        # Handle case where tracer is not available (e.g., tests)
+        tracer: LangfuseTracer | None = getattr(self, "_tracer", None)
+        trace_ctx = tracer.trace(
+            trace_id=trace_id,
+            scenario_id=scenario_id,
+            service=alert.get("service"),
+        ) if tracer else nullcontext()
 
-        # Check if the alert was flagged for prompt injection
-        injection_flagged = any("prompt_injection" in f for f in guard_result.flags)
+        with trace_ctx:
+            # 1. Input Guard (sanitize + redact before anything else).
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Input Guard",
+                    step="sanitize",
+                    input_data={"service": alert.get("service")},
+                )
+            guard_result = inspect(alert)
+            if guard_result.rejected:
+                raise HTTPException(status_code=400, detail=guard_result.reason)
+            sanitized_alert = guard_result.sanitized_alert
 
-        # 2. Classifier.
-        try:
-            classification = self.classifier.run(trace_id, sanitized_alert)
-        except AgentEscalation as exc:
-            ticket = self._escalated_ticket(
-                trace_id, sanitized_alert, f"classifier escalation: {exc}", scenario_id
-            )
-            return {"ticket": ticket.model_dump(mode="json"), "trace_id": trace_id}
+            # Check if the alert was flagged for prompt injection
+            injection_flagged = any("prompt_injection" in f for f in guard_result.flags)
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Input Guard",
+                    step="complete",
+                    input_data={"flags": guard_result.flags},
+                    output_data={"injection_flagged": injection_flagged},
+                )
 
-        # 3. Diagnosis.
-        try:
-            diagnosis = self.diagnosis.run(
-                trace_id=trace_id,
-                alert=sanitized_alert,
-                classification=classification,
-                scenario_id=scenario_id,
-            )
-        except AgentEscalation as exc:
-            ticket = self._escalated_ticket(
-                trace_id,
-                sanitized_alert,
-                f"diagnosis escalation: {exc}",
-                scenario_id,
-                classification=classification,
-            )
-            return {"ticket": ticket.model_dump(mode="json"), "trace_id": trace_id}
+            # 2. Classifier.
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Classifier Agent",
+                    step="start",
+                    input_data={"service": sanitized_alert.get("service")},
+                )
+            try:
+                classification = self.classifier.run(trace_id, sanitized_alert)
+            except AgentEscalation as exc:
+                if tracer:
+                    tracer.log_agent_step(
+                        trace_id=trace_id,
+                        agent="Classifier Agent",
+                        step="escalation",
+                        output_data={"error": str(exc)},
+                    )
+                ticket = self._escalated_ticket(
+                    trace_id, sanitized_alert, f"classifier escalation: {exc}", scenario_id
+                )
+                return {"ticket": ticket.model_dump(mode="json"), "trace_id": trace_id}
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Classifier Agent",
+                    step="complete",
+                    output_data={
+                        "severity": classification.severity.value,
+                        "confidence": classification.confidence,
+                        "runbook": "",
+                    },
+                )
 
-        # 4. Ticket Creator.
-        try:
-            ticket = self.ticket_creator.run(
-                trace_id=trace_id,
-                alert=sanitized_alert,
-                classification=classification,
-                diagnosis=diagnosis,
-                scenario_id=scenario_id,
-            )
-        except AgentEscalation as exc:
-            ticket = self._escalated_ticket(
-                trace_id,
-                sanitized_alert,
-                f"ticket creator escalation: {exc}",
-                scenario_id,
-                classification=classification,
-            )
+            # 3. Diagnosis.
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Diagnosis Agent",
+                    step="start",
+                    input_data={"severity": classification.severity.value},
+                )
+            try:
+                diagnosis = self.diagnosis.run(
+                    trace_id=trace_id,
+                    alert=sanitized_alert,
+                    classification=classification,
+                    scenario_id=scenario_id,
+                )
+            except AgentEscalation as exc:
+                if tracer:
+                    tracer.log_agent_step(
+                        trace_id=trace_id,
+                        agent="Diagnosis Agent",
+                        step="escalation",
+                        output_data={"error": str(exc)},
+                    )
+                ticket = self._escalated_ticket(
+                    trace_id,
+                    sanitized_alert,
+                    f"diagnosis escalation: {exc}",
+                    scenario_id,
+                    classification=classification,
+                )
+                return {"ticket": ticket.model_dump(mode="json"), "trace_id": trace_id}
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Diagnosis Agent",
+                    step="complete",
+                    output_data={
+                        "root_cause_category": diagnosis.root_cause_category,
+                        "runbook_id": diagnosis.runbook_id,
+                        "proposals": len(diagnosis.proposed_actions),
+                    },
+                )
 
-        # Ensure ticket has a valid title (never "{}")
-        if not ticket.title or ticket.title == "{}":
-            ticket.title = self._fallback_ticket_title(
-                classification.severity, diagnosis.root_cause_category
-            )
+            # 4. Ticket Creator.
+            if tracer:
+                tracer.log_agent_step(
+                    trace_id=trace_id,
+                    agent="Ticket Creator",
+                    step="start",
+                    input_data={"root_cause": diagnosis.root_cause_category},
+                )
+            try:
+                ticket = self.ticket_creator.run(
+                    trace_id=trace_id,
+                    alert=sanitized_alert,
+                    classification=classification,
+                    diagnosis=diagnosis,
+                    scenario_id=scenario_id,
+                )
+            except AgentEscalation as exc:
+                if tracer:
+                    tracer.log_agent_step(
+                        trace_id=trace_id,
+                        agent="Ticket Creator",
+                        step="escalation",
+                        output_data={"error": str(exc)},
+                    )
+                ticket = self._escalated_ticket(
+                    trace_id,
+                    sanitized_alert,
+                    f"ticket creator escalation: {exc}",
+                    scenario_id,
+                    classification=classification,
+                )
 
-        # 5. Approval Gate: decide on each proposed action.
-        # If injection was flagged, drop any proposals and route to security.
-        proposal_outcomes = []
-        # Deduplicate proposals by (action_type, target, runbook_id)
-        seen_proposals: set[tuple[str, str, str]] = set()
-        unique_proposals = []
-        for proposal in diagnosis.proposed_actions:
-            action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
-            target = getattr(proposal, "target", None) or proposal.get("target")
-            runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-            if not action_type or not target:
-                continue
-            key = (action_type, target, runbook_id or diagnosis.runbook_id)
-            if key not in seen_proposals:
-                seen_proposals.add(key)
-                unique_proposals.append(proposal)
+            # Ensure ticket has a valid title (never "{}")
+            if not ticket.title or ticket.title == "{}":
+                ticket.title = self._fallback_ticket_title(
+                    classification.severity, diagnosis.root_cause_category
+                )
 
-        if injection_flagged:
-            # Drop all proposals, record why, route ticket to security
-            for proposal in unique_proposals:
+            # Update trace metadata with ticket info
+            if tracer:
+                tracer.update_trace_metadata(trace_id, {
+                    "ticket_id": ticket.ticket_id,
+                    "severity": classification.severity.value,
+                    "assignee": ticket.assignee,
+                })
+
+            # 5. Approval Gate: decide on each proposed action.
+            # If injection was flagged, drop any proposals and route to security.
+            proposal_outcomes = []
+            # Deduplicate proposals by (action_type, target, runbook_id)
+            seen_proposals: set[tuple[str, str, str]] = set()
+            unique_proposals = []
+            for proposal in diagnosis.proposed_actions:
                 action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
                 target = getattr(proposal, "target", None) or proposal.get("target")
                 runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-                risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
                 if not action_type or not target:
                     continue
-                # Create a dropped proposal record
-                from .approval import Proposal, ProposalStatus
-                import uuid as uuid_mod
-                prop_id = f"PROP-{uuid_mod.uuid4().hex[:12]}"
-                dropped = Proposal(
-                    proposal_id=prop_id,
-                    ticket_id=ticket.ticket_id,
+                key = (action_type, target, runbook_id or diagnosis.runbook_id)
+                if key not in seen_proposals:
+                    seen_proposals.add(key)
+                    unique_proposals.append(proposal)
+
+            if injection_flagged:
+                # Drop all proposals, record why, route ticket to security
+                for proposal in unique_proposals:
+                    action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+                    target = getattr(proposal, "target", None) or proposal.get("target")
+                    runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+                    risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                    if not action_type or not target:
+                        continue
+                    # Create a dropped proposal record
+                    from .approval import Proposal, ProposalStatus
+                    import uuid as uuid_mod
+                    prop_id = f"PROP-{uuid_mod.uuid4().hex[:12]}"
+                    dropped = Proposal(
+                        proposal_id=prop_id,
+                        ticket_id=ticket.ticket_id,
+                        trace_id=trace_id,
+                        action_type=ActionType(action_type),
+                        target=target,
+                        runbook_id=runbook_id or diagnosis.runbook_id,
+                        risk_note=risk_note + " [DROPPED: prompt injection flagged by Input Guard]",
+                        status=ProposalStatus.DROPPED,
+                        severity=classification.severity,
+                        runbook_safe=False,
+                        created_at=self.approval_gate.clock.now().isoformat(),
+                        decided_at=self.approval_gate.clock.now().isoformat(),
+                        decided_by="system",
+                        decided_by_role=None,
+                    )
+                    self.approval_gate.store.create_proposal(dropped)
+                    self.approval_gate.store.append_audit(
+                        trace_id=trace_id,
+                        proposal_id=prop_id,
+                        action="dropped",
+                        approver="system",
+                        approver_role=None,
+                        detail=f"{action_type} dropped: prompt injection flagged by Input Guard",
+                    )
+                    proposal_outcomes.append(dropped.model_dump(mode="json"))
+            else:
+                # Normal processing
+                for proposal in unique_proposals:
+                    action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
+                    target = getattr(proposal, "target", None) or proposal.get("target")
+                    runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
+                    risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                    if not action_type or not target:
+                        continue
+                    decided = self.approval_gate.evaluate(
+                        trace_id=trace_id,
+                        ticket_id=ticket.ticket_id,
+                        action_type=ActionType(action_type),
+                        target=target,
+                        runbook_id=runbook_id or diagnosis.runbook_id,
+                        runbook_content=self._runbook_content(diagnosis.runbook_id),
+                        risk_note=risk_note,
+                        severity=classification.severity,
+                    )
+                    proposal_outcomes.append(decided.model_dump(mode="json"))
+
+            # Log approval gate step
+            if tracer:
+                tracer.log_agent_step(
                     trace_id=trace_id,
-                    action_type=ActionType(action_type),
-                    target=target,
-                    runbook_id=runbook_id or diagnosis.runbook_id,
-                    risk_note=risk_note + " [DROPPED: prompt injection flagged by Input Guard]",
-                    status=ProposalStatus.DROPPED,
-                    severity=classification.severity,
-                    runbook_safe=False,
-                    created_at=self.approval_gate.clock.now().isoformat(),
-                    decided_at=self.approval_gate.clock.now().isoformat(),
-                    decided_by="system",
-                    decided_by_role=None,
+                    agent="Approval Gate",
+                    step="evaluate_proposals",
+                    input_data={"proposal_count": len(unique_proposals)},
+                    output_data={"outcomes": [p.get("status") for p in proposal_outcomes]},
                 )
-                self.approval_gate.store.create_proposal(dropped)
-                self.approval_gate.store.append_audit(
-                    trace_id=trace_id,
-                    proposal_id=prop_id,
-                    action="dropped",
-                    approver="system",
-                    approver_role=None,
-                    detail=f"{action_type} dropped: prompt injection flagged by Input Guard",
-                )
-                proposal_outcomes.append(dropped.model_dump(mode="json"))
-        else:
-            # Normal processing
-            for proposal in unique_proposals:
-                action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
-                target = getattr(proposal, "target", None) or proposal.get("target")
-                runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-                risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
-                if not action_type or not target:
-                    continue
-                decided = self.approval_gate.evaluate(
-                    trace_id=trace_id,
-                    ticket_id=ticket.ticket_id,
-                    action_type=ActionType(action_type),
-                    target=target,
-                    runbook_id=runbook_id or diagnosis.runbook_id,
-                    runbook_content=self._runbook_content(diagnosis.runbook_id),
-                    risk_note=risk_note,
-                    severity=classification.severity,
-                )
-                proposal_outcomes.append(decided.model_dump(mode="json"))
+
+        # Flush tracer
+        if tracer:
+            tracer.flush()
 
         return {
             "ticket": ticket.model_dump(mode="json"),

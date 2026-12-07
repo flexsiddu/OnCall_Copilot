@@ -9,6 +9,7 @@ Generator. Run with:
 
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -17,7 +18,7 @@ from typing import Any
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from . import mock_env
@@ -30,6 +31,7 @@ from .pipeline import Pipeline
 from .schemas import Severity, TicketCreate, TicketStatus
 from .tools.actions import execute_action
 from .llm import get_global_rate_limiter
+from .tracing import get_tracer
 
 
 class AlertRateLimiter:
@@ -171,8 +173,11 @@ def create_app(
     # Pipeline
     # ------------------------------------------------------------------ #
 
+    # Initialize Langfuse tracer
+    tracer = get_tracer()
+
     if pipeline is None:
-        pipeline = Pipeline(env=env, approver_keys=approver_keys)
+        pipeline = Pipeline(env=env, approver_keys=approver_keys, tracer=tracer)
 
     # Report Generator: runs when a ticket is closed (triggered via
     # POST /reports/{ticket_id}).
@@ -230,13 +235,21 @@ def create_app(
     @app.post("/alerts", tags=["triage"])
     async def post_alert(
         request: Request,
-        alert: dict[str, Any],
-        scenario_id: str | None = Query(default=None),
+        body: dict[str, Any] = Body(...),
     ):
         """Run the triage pipeline for an alert and return the ticket + trace_id.
 
+        Expected JSON body:
+            {
+                "alert": { ... alert fields ... },
+                "scenario_id": "EVAL-001"   # optional
+            }
+
         Rate limited by global semaphore (max 10 concurrent) and per-IP rate limiter.
         """
+        alert = body.get("alert", body)  # fallback: treat whole body as alert
+        scenario_id = body.get("scenario_id")
+
         global _alerts_semaphore, _alerts_rate_limiter
         
         # Per-IP rate limiting
@@ -248,7 +261,10 @@ def create_app(
             )
         
         async with _alerts_semaphore:
-            return pipeline.run(alert, scenario_id=scenario_id)
+            # pipeline.run() performs blocking HTTP calls to the mock API
+            # (same server), so run it in a worker thread to avoid blocking
+            # the asyncio event loop (which would deadlock on /roster etc.).
+            return await asyncio.to_thread(pipeline.run, alert, scenario_id=scenario_id)
 
     # ------------------------------------------------------------------ #
     # Approval Gate (human-only endpoints, per-approver API keys with hmac).

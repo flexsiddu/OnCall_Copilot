@@ -12,6 +12,8 @@ pyyaml
 openai
 tenacity
 
-# Later phases (not imported yet):
-#   langfuse -> Phase 6 (tracing)
-#   streamlit -> Phase 6 (UI)
+# Phase 6 dependencies:
+langfuse
+streamlit
+plotly
+pandas

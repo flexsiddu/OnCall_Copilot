@@ -39,6 +39,7 @@ from openai import APIStatusError, APITimeoutError, OpenAI
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
 
 from .tools.audit import AuditLogger
+from .tracing import get_tracer
 
 # Thread-local storage for current agent name
 _agent_context = threading.local()
@@ -199,6 +200,7 @@ class LLMClient:
         complete_fn: Callable[..., Any] | None = None,
         rate_limiter: RateLimiter | None = None,
         audit_logger: AuditLogger | None = None,
+        tracer: Any = None,
     ) -> None:
         self.config = _load_config(path=config_path)
         self.api_key = os.environ.get("NVIDIA_API_KEY", "")
@@ -230,6 +232,9 @@ class LLMClient:
 
         # Audit logger for model calls
         self._audit_logger = audit_logger or AuditLogger("audit.jsonl")
+
+        # Langfuse tracer
+        self._tracer = tracer or get_tracer()
 
         # Print config at startup
         self._print_config()
@@ -356,6 +361,7 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         trace_id: str,
+        fallback_used: bool = False,
     ) -> LLMCall:
         """One completion attempt, including fault injection."""
         self._maybe_fault_inject(trace_id)
@@ -377,20 +383,36 @@ class LLMClient:
         call = self._parse_response(response)
         latency_ms = (time.perf_counter() - start_time) * 1000
 
-        # Log model call to audit
+        # Log model call to both audit and Langfuse tracer
+        agent_name = self._get_agent_name()
         self._audit_logger.log_model_call(
             trace_id=trace_id,
-            agent=self._get_agent_name(),
+            agent=agent_name,
             model=call.model,
             prompt_tokens=call.prompt_tokens,
             completion_tokens=call.completion_tokens,
             reasoning_tokens=call.reasoning_tokens,
             total_tokens=call.total_tokens,
             latency_ms=latency_ms,
-            fallback_used=False,
+            fallback_used=fallback_used,
             prompt_preview=str(messages[-1])[:200] if messages else "",
             completion_preview=call.content[:200] if call.content else "",
         )
+        # Log to Langfuse tracer
+        if self._tracer:
+            self._tracer.log_model_call(
+                trace_id=trace_id,
+                agent=agent_name,
+                model=call.model,
+                prompt_tokens=call.prompt_tokens,
+                completion_tokens=call.completion_tokens,
+                reasoning_tokens=call.reasoning_tokens,
+                total_tokens=call.total_tokens,
+                latency_ms=latency_ms,
+                fallback_used=fallback_used,
+                prompt_preview=str(messages[-1])[:200] if messages else "",
+                completion_preview=call.content[:200] if call.content else "",
+            )
         return call
 
     def _get_agent_name(self) -> str:
@@ -469,6 +491,7 @@ class LLMClient:
         max_tokens: int,
         trace_id: str,
         max_attempts: int,
+        fallback_used: bool = False,
     ) -> LLMCall:
         """Call *model* with Tenacity exponential backoff (rate limits/timeouts)."""
         retryer = Retrying(
@@ -485,6 +508,7 @@ class LLMClient:
                     temperature,
                     max_tokens,
                     trace_id,
+                    fallback_used=fallback_used,
                 )
 
     # ------------------------------------------------------------------ #
@@ -534,6 +558,7 @@ class LLMClient:
                 max_tokens=max_tokens,
                 trace_id=trace_id,
                 max_attempts=MAX_PRIMARY_ATTEMPTS,
+                fallback_used=False,
             )
         except TokenBudgetExceeded:
             raise  # budget exhaustion is terminal: no retry, no fallback
@@ -551,6 +576,7 @@ class LLMClient:
                         max_tokens=max_tokens,
                         trace_id=trace_id,
                         max_attempts=MAX_FALLBACK_ATTEMPTS,
+                        fallback_used=True,
                     )
                     fallback_used = True
                 except Exception as exc2:  # noqa: BLE001
@@ -642,6 +668,7 @@ class LLMClient:
                     max_tokens=max_tokens,
                     trace_id=trace_id,
                     max_attempts=MAX_PRIMARY_ATTEMPTS,
+                    fallback_used=False,
                 )
         except TokenBudgetExceeded:
             raise
@@ -659,6 +686,7 @@ class LLMClient:
                         max_tokens=max_tokens,
                         trace_id=trace_id,
                         max_attempts=MAX_FALLBACK_ATTEMPTS,
+                        fallback_used=True,
                     )
                     fallback_used = True
                 except Exception as exc2:

@@ -18,6 +18,7 @@ from . import (
 )
 from .audit import AuditLogger
 from .registry import ToolRegistry
+from ..tracing import get_tracer
 
 __all__ = [
     "AuditLogger",
@@ -42,6 +43,7 @@ APPROVAL_GATE = "Approval Gate"
 
 def build_default_registry(
     audit_logger: AuditLogger | None = None,
+    tracer: Any | None = None,
 ) -> ToolRegistry:
     """Build the default tool registry with all tools registered.
 
@@ -53,7 +55,7 @@ def build_default_registry(
     if audit_logger is None:
         audit_logger = AuditLogger("audit.jsonl")
 
-    registry = ToolRegistry(audit_logger)
+    registry = ToolRegistry(audit_logger, tracer=tracer or get_tracer())
 
     # Diagnosis Agent -- read-only monitoring tools.
     registry.register("get_logs", monitoring.get_logs, agent=DIAGNOSIS_AGENT, access="read")

@@ -8,6 +8,7 @@ directly.
 
 Every allowed call is logged to the append-only JSONL audit log with
 ``trace_id``, agent, tool, inputs, outputs and latency, after redaction.
+Also logs to Langfuse if configured.
 
 Tool results are processed by the Input Guard before being returned to the
 calling agent: secrets are redacted, injection patterns are replaced with
@@ -18,10 +19,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from .audit import AuditLogger
 from ..guard import process_tool_result, redact_value
+from ..tracing import get_tracer
 
 
 @dataclass
@@ -37,9 +39,14 @@ class ToolEntry:
 class ToolRegistry:
     """Registry mapping tool names to their permitted agent and callable."""
 
-    def __init__(self, audit_logger: AuditLogger) -> None:
+    def __init__(
+        self,
+        audit_logger: AuditLogger,
+        tracer: Optional[Any] = None,
+    ) -> None:
         self._entries: dict[str, ToolEntry] = {}
         self._audit = audit_logger
+        self._tracer = tracer or get_tracer()
 
     # ------------------------------------------------------------------ #
     # Registration
@@ -116,6 +123,18 @@ class ToolRegistry:
                 denied=True,
                 error=False,
             )
+            # Also log denied call to Langfuse
+            if self._tracer:
+                self._tracer.log_tool_call(
+                    trace_id=trace_id,
+                    agent=agent,
+                    tool=name,
+                    inputs=redacted_inputs,
+                    outputs=None,
+                    latency_ms=0.0,
+                    denied=True,
+                    error=False,
+                )
             raise PermissionError(
                 f"Agent '{agent}' is not permitted to call '{name}' "
                 f"(registered agent: {entry.agent!r})"
@@ -143,6 +162,19 @@ class ToolRegistry:
                 error=False,
                 guard_flags=flags,
             )
+            # Also log to Langfuse
+            if self._tracer:
+                self._tracer.log_tool_call(
+                    trace_id=trace_id,
+                    agent=agent,
+                    tool=name,
+                    inputs=redacted_inputs,
+                    outputs=redacted_outputs,
+                    latency_ms=latency_ms,
+                    denied=False,
+                    error=False,
+                    guard_flags=flags,
+                )
             return processed_outputs
         except Exception as exc:  # noqa: BLE001
             latency_ms = (time.perf_counter() - start) * 1000.0
@@ -156,4 +188,16 @@ class ToolRegistry:
                 denied=False,
                 error=True,
             )
+            # Also log error to Langfuse
+            if self._tracer:
+                self._tracer.log_tool_call(
+                    trace_id=trace_id,
+                    agent=agent,
+                    tool=name,
+                    inputs=redacted_inputs,
+                    outputs=str(exc),
+                    latency_ms=latency_ms,
+                    denied=False,
+                    error=True,
+                )
             raise

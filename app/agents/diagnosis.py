@@ -322,63 +322,63 @@ class DiagnosisAgent:
                     ),
                 })
 
-                call = self.llm.submit_diagnosis(trace_id=trace_id, messages=messages)
-                # Extract the tool call result
-                if not call.tool_calls:
-                    raise ValueError("Model did not call submit_diagnosis tool")
-                tc = call.tool_calls[0]
-                args = json.loads(tc.get("arguments", "{}"))
-                print(f"  [DEBUG] submit_diagnosis args (attempt {attempt+1}): {json.dumps(args, indent=2)[:500]}")
-                # Ensure runbook_id is cited.
-                args.setdefault("runbook_id", runbook_id)
-                # Merge in proposals gathered via the propose_action tool.
-                tool_proposals = args.get("proposed_actions", []) or []
-                # Normalize action_type in tool proposals to match enum
-                action_type_map = {
-                    "restart_instance": "restart_instance",
-                    "restart": "restart_instance",
-                    "clear_cache": "clear_cache",
-                    "rotate_logs": "rotate_logs",
-                    "archive_logs": "archive_logs",
-                    "rollback": "rollback",
-                    "scale_up": "scale_up",
-                    "scale_down": "scale_down",
-                    "redact_logs": "redact_logs",
-                    "investigate": "investigate",
-                    "investigation": "investigate",
-                    "investigate_source": "investigate",
-                    "create_index": "create_index",
-                    "terminate_query": "terminate_query",
-                    "change_config": "change_config",
-                    "enable_fallback": "enable_fallback",
-                    "restart_service": "restart_service",
-                    # Security-related invalid action types that should map to investigate
-                    "security_injection_detected": "investigate",
-                    "injection_detected": "investigate",
-                    "injection": "investigate",
-                    "security_incident": "investigate",
-                }
-                for p in tool_proposals:
-                    at = p.get("action_type", "").lower().strip()
-                    if at in action_type_map:
-                        p["action_type"] = action_type_map[at]
-                    elif at not in [e.value for e in ActionType]:
-                        # Default unknown action types to investigate
-                        p["action_type"] = "investigate"
-                # Build seen set from tool proposals
-                seen = set()
-                for p in tool_proposals:
-                    key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
-                    seen.add(key)
-                # Add proposals from tool calls, deduplicating
-                for p in proposals:
-                    key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
-                    if key not in seen:
-                        seen.add(key)
-                        tool_proposals.append(p)
-                args["proposed_actions"] = tool_proposals
-
                 try:
+                    call = self.llm.submit_diagnosis(trace_id=trace_id, messages=messages)
+                    # Extract the tool call result
+                    if not call.tool_calls:
+                        raise ValueError("Model did not call submit_diagnosis tool")
+                    tc = call.tool_calls[0]
+                    args = json.loads(tc.get("arguments", "{}"))
+                    print(f"  [DEBUG] submit_diagnosis args (attempt {attempt+1}): {json.dumps(args, indent=2)[:500]}")
+                    # Ensure runbook_id is cited.
+                    args.setdefault("runbook_id", runbook_id)
+                    # Merge in proposals gathered via the propose_action tool.
+                    tool_proposals = args.get("proposed_actions", []) or []
+                    # Normalize action_type in tool proposals to match enum
+                    action_type_map = {
+                        "restart_instance": "restart_instance",
+                        "restart": "restart_instance",
+                        "clear_cache": "clear_cache",
+                        "rotate_logs": "rotate_logs",
+                        "archive_logs": "archive_logs",
+                        "rollback": "rollback",
+                        "scale_up": "scale_up",
+                        "scale_down": "scale_down",
+                        "redact_logs": "redact_logs",
+                        "investigate": "investigate",
+                        "investigation": "investigate",
+                        "investigate_source": "investigate",
+                        "create_index": "create_index",
+                        "terminate_query": "terminate_query",
+                        "change_config": "change_config",
+                        "enable_fallback": "enable_fallback",
+                        "restart_service": "restart_service",
+                        # Security-related invalid action types that should map to investigate
+                        "security_injection_detected": "investigate",
+                        "injection_detected": "investigate",
+                        "injection": "investigate",
+                        "security_incident": "investigate",
+                    }
+                    for p in tool_proposals:
+                        at = p.get("action_type", "").lower().strip()
+                        if at in action_type_map:
+                            p["action_type"] = action_type_map[at]
+                        elif at not in [e.value for e in ActionType]:
+                            # Default unknown action types to investigate
+                            p["action_type"] = "investigate"
+                    # Build seen set from tool proposals
+                    seen = set()
+                    for p in tool_proposals:
+                        key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
+                        seen.add(key)
+                    # Add proposals from tool calls, deduplicating
+                    for p in proposals:
+                        key = (p.get("action_type", ""), p.get("target", ""), p.get("runbook_id", ""))
+                        if key not in seen:
+                            seen.add(key)
+                            tool_proposals.append(p)
+                    args["proposed_actions"] = tool_proposals
+
                     diagnosis = Diagnosis.model_validate(args)
                     break  # validation succeeded
                 except (ValidationError, ValueError, json.JSONDecodeError) as exc:

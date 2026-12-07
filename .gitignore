@@ -25,6 +25,8 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+.streamlit
+.streamlit_isolated
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
@@ -133,6 +135,3 @@ outbox/
 *.db
 *.sqlite
 *.sqlite3
-
-# Phase scripts / throwaway verification
-verify_phase4.py

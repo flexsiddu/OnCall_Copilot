@@ -43,8 +43,14 @@ def approver_keys():
 @pytest.fixture()
 def client(approver_keys):
     """A fresh FastAPI TestClient backed by an isolated mock environment."""
+    import os
     from app.main import create_app
 
-    app = create_app()
-    with TestClient(app) as c:
-        yield c
+    # Use in-memory database for test isolation
+    os.environ["MOCK_TICKETS_DB_PATH"] = ":memory:"
+    try:
+        app = create_app()
+        with TestClient(app) as c:
+            yield c
+    finally:
+        os.environ.pop("MOCK_TICKETS_DB_PATH", None)
