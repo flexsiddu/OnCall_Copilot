@@ -108,7 +108,10 @@ class ToolRegistry:
         # redacting/auditing, but keep it for the actual function call.
         http_client = inputs.pop("client", None)
 
-        # Redact inputs before any audit logging.
+        # Keep original inputs for denied call audit (better debugging)
+        original_inputs = dict(inputs)
+
+        # Redact inputs for allowed calls and audit logging.
         redacted_inputs = redact_value(inputs)
 
         # Permission check.
@@ -117,7 +120,7 @@ class ToolRegistry:
                 trace_id=trace_id,
                 agent=agent,
                 tool=name,
-                inputs=redacted_inputs,
+                inputs=redact_value(original_inputs),  # redacted for audit
                 outputs=None,
                 latency_ms=0.0,
                 denied=True,
@@ -129,7 +132,7 @@ class ToolRegistry:
                     trace_id=trace_id,
                     agent=agent,
                     tool=name,
-                    inputs=redacted_inputs,
+                    inputs=redact_value(original_inputs),
                     outputs=None,
                     latency_ms=0.0,
                     denied=True,

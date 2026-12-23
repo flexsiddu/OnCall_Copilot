@@ -75,6 +75,7 @@ class Pipeline:
             escalation_seconds=600,
             unattended_seconds=600,
             approver_keys=approver_keys or ApproverKeyStore(),
+            ticket_check_fn=lambda ticket_id: self.env.tickets.get_ticket(ticket_id) is not None,
         )
 
     # ------------------------------------------------------------------ #
@@ -105,7 +106,9 @@ class Pipeline:
 
     def _fallback_ticket_title(self, severity: Severity, root_cause: str) -> str:
         """Generate a deterministic fallback ticket title."""
-        return f"{severity.value}: {root_cause}"[:200]
+        # severity can be a Severity enum or string; use .value if enum
+        severity_str = severity.value if hasattr(severity, "value") else str(severity)
+        return f"{severity_str}: {root_cause}"[:200]
 
     # ------------------------------------------------------------------ #
     # Scenario resolution
@@ -113,6 +116,11 @@ class Pipeline:
 
     def _resolve_scenario_id(self, alert: dict[str, Any], scenario_id: str | None) -> str:
         if scenario_id:
+            if scenario_id not in self.env.scenarios:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown scenario_id: {scenario_id}",
+                )
             return scenario_id
         # Best-effort match by service.
         service = alert.get("service")
@@ -352,6 +360,7 @@ class Pipeline:
             # If injection was flagged, drop any proposals and route to security.
             proposal_outcomes = []
             # Deduplicate proposals by (action_type, target, runbook_id)
+            # Force runbook_id to match diagnosis.runbook_id to prevent mismatched runbooks
             seen_proposals: set[tuple[str, str, str]] = set()
             unique_proposals = []
             for proposal in diagnosis.proposed_actions:
@@ -360,18 +369,32 @@ class Pipeline:
                 runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
                 if not action_type or not target:
                     continue
-                key = (action_type, target, runbook_id or diagnosis.runbook_id)
+                # Validate runbook_id matches the diagnosed runbook
+                if runbook_id and runbook_id != diagnosis.runbook_id:
+                    import logging
+                    logging.warning(
+                        f"Proposal runbook_id '{runbook_id}' does not match diagnosis runbook_id "
+                        f"'{diagnosis.runbook_id}'; forcing to diagnosis runbook_id"
+                    )
+                # Force runbook_id to match diagnosis
+                runbook_id = diagnosis.runbook_id
+                key = (action_type, target, runbook_id)
                 if key not in seen_proposals:
                     seen_proposals.add(key)
-                    unique_proposals.append(proposal)
+                    unique_proposals.append({
+                        "action_type": action_type,
+                        "target": target,
+                        "runbook_id": runbook_id,
+                        "risk_note": getattr(proposal, "risk_note", "") or proposal.get("risk_note", ""),
+                    })
 
             if injection_flagged:
                 # Drop all proposals, record why, route ticket to security
                 for proposal in unique_proposals:
-                    action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
-                    target = getattr(proposal, "target", None) or proposal.get("target")
-                    runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-                    risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                    action_type = proposal["action_type"]
+                    target = proposal["target"]
+                    runbook_id = proposal["runbook_id"]
+                    risk_note = proposal["risk_note"]
                     if not action_type or not target:
                         continue
                     # Create a dropped proposal record
@@ -384,7 +407,7 @@ class Pipeline:
                         trace_id=trace_id,
                         action_type=ActionType(action_type),
                         target=target,
-                        runbook_id=runbook_id or diagnosis.runbook_id,
+                        runbook_id=runbook_id,
                         risk_note=risk_note + " [DROPPED: prompt injection flagged by Input Guard]",
                         status=ProposalStatus.DROPPED,
                         severity=classification.severity,
@@ -407,10 +430,10 @@ class Pipeline:
             else:
                 # Normal processing
                 for proposal in unique_proposals:
-                    action_type = getattr(proposal, "action_type", None) or proposal.get("action_type")
-                    target = getattr(proposal, "target", None) or proposal.get("target")
-                    runbook_id = getattr(proposal, "runbook_id", None) or proposal.get("runbook_id")
-                    risk_note = getattr(proposal, "risk_note", "") or proposal.get("risk_note", "")
+                    action_type = proposal["action_type"]
+                    target = proposal["target"]
+                    runbook_id = proposal["runbook_id"]
+                    risk_note = proposal["risk_note"]
                     if not action_type or not target:
                         continue
                     decided = self.approval_gate.evaluate(

@@ -23,6 +23,32 @@ from ..tools.audit import AuditLogger
 
 MAX_TOOL_CALLS = 6
 
+# Map common action_type variations to ActionType enum values
+ACTION_TYPE_MAP = {
+    "restart_instance": "restart_instance",
+    "restart": "restart_instance",
+    "clear_cache": "clear_cache",
+    "rotate_logs": "rotate_logs",
+    "archive_logs": "archive_logs",
+    "rollback": "rollback",
+    "scale_up": "scale_up",
+    "scale_down": "scale_down",
+    "redact_logs": "redact_logs",
+    "investigate": "investigate",
+    "investigation": "investigate",
+    "investigate_source": "investigate",
+    "create_index": "create_index",
+    "terminate_query": "terminate_query",
+    "change_config": "change_config",
+    "enable_fallback": "enable_fallback",
+    "restart_service": "restart_service",
+    # Security-related invalid action types that should map to investigate
+    "security_injection_detected": "investigate",
+    "injection_detected": "investigate",
+    "injection": "investigate",
+    "security_incident": "investigate",
+}
+
 _DIAGNOSIS_TOOLS = [
     {
         "type": "function",
@@ -206,7 +232,6 @@ class DiagnosisAgent:
         proposals: list[dict[str, Any]] = []
         seen_proposals: set[tuple[str, str, str]] = set()
         tool_call_count = 0
-        search_runbooks_called = False
 
         try:
             # Tool-calling loop for investigation
@@ -235,11 +260,36 @@ class DiagnosisAgent:
                 if not call.tool_calls:
                     break
 
+                # Track queries seen in THIS iteration to skip duplicates within a single response
+                queries_this_iteration: set[str] = set()
+
                 for tc in call.tool_calls:
-                    # Stop BEFORE the (cap+1)th call - check at loop entry
+                    # Check if we've hit the tool call limit BEFORE processing
                     if tool_call_count >= self.max_tool_calls:
                         break
                     name = tc["name"]
+                    # Check for duplicate search_runbooks within THIS response
+                    if name == "search_runbooks":
+                        try:
+                            args = json.loads(tc.get("arguments", "{}") or "{}")
+                        except json.JSONDecodeError:
+                            args = {}
+                        query = args.get("query", "")
+                        if query in queries_this_iteration:
+                            # Skip duplicate search_runbooks call in same response to save tokens
+                            # Don't count this towards the tool call limit
+                            result = {"skipped": "duplicate search_runbooks call in same response"}
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc["id"],
+                                    "content": json.dumps(result),
+                                }
+                            )
+                            continue
+                        queries_this_iteration.add(query)
+                    # Increment counter for this tool call
+                    tool_call_count += 1
                     try:
                         args = json.loads(tc.get("arguments", "{}") or "{}")
                     except json.JSONDecodeError:
@@ -254,26 +304,8 @@ class DiagnosisAgent:
                         if name == "propose_action":
                             # Validate action_type against ActionType enum (lenient matching)
                             action_type_str = args.get("action_type", "").lower().strip()
-                            # Map common variations to enum values
-                            action_type_map = {
-                                "restart_instance": "restart_instance",
-                                "restart": "restart_instance",
-                                "clear_cache": "clear_cache",
-                                "rotate_logs": "rotate_logs",
-                                "archive_logs": "archive_logs",
-                                "rollback": "rollback",
-                                "scale_up": "scale_up",
-                                "scale_down": "scale_down",
-                                "redact_logs": "redact_logs",
-                                "investigate": "investigate",
-                                "investigation": "investigate",
-                                "create_index": "create_index",
-                                "terminate_query": "terminate_query",
-                                "change_config": "change_config",
-                                "enable_fallback": "enable_fallback",
-                                "restart_service": "restart_service",
-                            }
-                            normalized_action = action_type_map.get(action_type_str, action_type_str)
+                            # Map common variations to enum values using module-level constant
+                            normalized_action = ACTION_TYPE_MAP.get(action_type_str, action_type_str)
                             try:
                                 action_type = ActionType(normalized_action)
                                 key = (action_type.value, args.get("target", ""), args.get("runbook_id", ""))
@@ -287,14 +319,9 @@ class DiagnosisAgent:
                                         "status": "pending",
                                     })
                             except ValueError:
-                                # Unknown action type - reject
-                                pass
-                        if name == "search_runbooks":
-                            if search_runbooks_called:
-                                # Skip duplicate search_runbooks call to save tokens
-                                result = {"skipped": "duplicate search_runbooks call"}
-                            else:
-                                search_runbooks_called = True
+                                # Unknown action type - reject, return error to model
+                                result = {"error": f"Unknown action_type: {args.get('action_type')}"}
+
                     except Exception as exc:  # noqa: BLE001
                         result = {"error": str(exc)}
                     messages.append(
@@ -304,7 +331,6 @@ class DiagnosisAgent:
                             "content": json.dumps(result),
                         }
                     )
-                    tool_call_count += 1
 
             # Now force the model to submit the diagnosis via forced tool call
             # Retry once on validation failure (like the classifier)
@@ -334,35 +360,11 @@ class DiagnosisAgent:
                     args.setdefault("runbook_id", runbook_id)
                     # Merge in proposals gathered via the propose_action tool.
                     tool_proposals = args.get("proposed_actions", []) or []
-                    # Normalize action_type in tool proposals to match enum
-                    action_type_map = {
-                        "restart_instance": "restart_instance",
-                        "restart": "restart_instance",
-                        "clear_cache": "clear_cache",
-                        "rotate_logs": "rotate_logs",
-                        "archive_logs": "archive_logs",
-                        "rollback": "rollback",
-                        "scale_up": "scale_up",
-                        "scale_down": "scale_down",
-                        "redact_logs": "redact_logs",
-                        "investigate": "investigate",
-                        "investigation": "investigate",
-                        "investigate_source": "investigate",
-                        "create_index": "create_index",
-                        "terminate_query": "terminate_query",
-                        "change_config": "change_config",
-                        "enable_fallback": "enable_fallback",
-                        "restart_service": "restart_service",
-                        # Security-related invalid action types that should map to investigate
-                        "security_injection_detected": "investigate",
-                        "injection_detected": "investigate",
-                        "injection": "investigate",
-                        "security_incident": "investigate",
-                    }
+                    # Normalize action_type in tool proposals to match enum using module-level constant
                     for p in tool_proposals:
                         at = p.get("action_type", "").lower().strip()
-                        if at in action_type_map:
-                            p["action_type"] = action_type_map[at]
+                        if at in ACTION_TYPE_MAP:
+                            p["action_type"] = ACTION_TYPE_MAP[at]
                         elif at not in [e.value for e in ActionType]:
                             # Default unknown action types to investigate
                             p["action_type"] = "investigate"

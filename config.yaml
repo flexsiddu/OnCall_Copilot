@@ -10,9 +10,6 @@ models:
   ticket_summary: nvidia/nemotron-3.5-lightning-30b-a3b
   report:         nvidia/nemotron-3.5-lightning-30b-a3b
   diagnosis:      nvidia/nemotron-3.5-super-vl-120b-a12b
-fallbacks:
-  diagnosis: [minimaxai/minimax-m3.1-flash]
-  default:   [minimaxai/minimax-m3.1-flash]
 
 nim:
   base_url: "https://integrate.api.nvidia.com/v1"
@@ -34,6 +31,8 @@ timeouts:
   diagnosis_total: 45
   ticket_and_paging_seconds: 10
   llm_request_seconds: 30
+  rate_limiter_acquire_seconds: 30
+  http_client_seconds: 15
   alert_to_ticket_total: 60
   # Approval Gate (Phase 4); configurable so tests can use short values.
   approval_escalation_seconds: 600

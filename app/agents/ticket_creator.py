@@ -131,7 +131,9 @@ class TicketCreatorAgent:
         finally:
             self.llm.clear_agent_context()
         # Deterministic fallback - never "{}"
-        return f"{severity}: {diagnosis.root_cause_category}"[:200]
+        # severity can be a Severity enum or string; use .value if enum
+        severity_str = severity.value if hasattr(severity, "value") else str(severity)
+        return f"{severity_str}: {diagnosis.root_cause_category}"[:200]
 
     # ------------------------------------------------------------------ #
     # Public API

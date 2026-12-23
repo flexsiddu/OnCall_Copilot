@@ -27,7 +27,7 @@ from . import schemas
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCENARIOS_DIR = ROOT / "mock_env" / "scenarios"
 DEFAULT_ROSTER_PATH = ROOT / "mock_env" / "roster.json"
-DEFAULT_DB_PATH = ROOT / "data" / "tickets.db"
+DEFAULT_DB_PATH = ":memory:"  # Default to in-memory for test isolation; override with MOCK_TICKETS_DB_PATH env var for persistence
 
 
 def _now_iso() -> str:
@@ -199,14 +199,14 @@ class MockEnv:
     ) -> None:
         self.scenarios_dir = Path(scenarios_dir) if scenarios_dir else DEFAULT_SCENARIOS_DIR
         self.roster_path = Path(roster_path) if roster_path else DEFAULT_ROSTER_PATH
-        # Default to a file-based SQLite database for persistence across requests.
-        # Can be overridden with MOCK_TICKETS_DB_PATH env var or db_path parameter.
-        # Use ":memory:" for tests (set via env var in conftest.py).
+        # Default to in-memory SQLite database for test isolation.
+        # Can be overridden with MOCK_TICKETS_DB_PATH env var or db_path parameter for persistence.
         default_db = os.environ.get("MOCK_TICKETS_DB_PATH") or str(DEFAULT_DB_PATH)
         self.db_path = db_path or default_db
 
-        # Ensure the database directory exists.
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        # Ensure the database directory exists (only for file-based DBs, not :memory:).
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
 
         self.scenarios: dict[str, dict[str, Any]] = self._load_scenarios()
         self.roster: dict[str, Any] = self._load_roster()

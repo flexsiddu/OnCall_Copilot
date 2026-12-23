@@ -92,19 +92,21 @@ class ReportGeneratorAgent:
         self.llm = llm
         self.registry = registry or build_default_registry(AuditLogger("audit.jsonl"))
 
-    def run(self, trace_id: str, ticket_id: str) -> tuple[IncidentReport, dict[str, Any]]:
+    def run(self, trace_id: str | None, ticket_id: str) -> tuple[IncidentReport, dict[str, Any]]:
         """Read the ticket and trace, build the report, send it to the outbox.
 
         Returns the validated :class:`IncidentReport` and the ``send_report``
         result.
         """
+        # Use ticket_id as trace_id for get_ticket call if trace_id is not provided
         ticket = self.registry.call(
             trace_id or ticket_id, REPORT_GENERATOR, "get_ticket", ticket_id=ticket_id
         )
-        trace_id = trace_id or ticket.get("trace_id", "")
+        # Use provided trace_id, or fall back to ticket's trace_id
+        effective_trace_id = trace_id if trace_id else ticket.get("trace_id", "")
         # get_trace now uses trace_id_filter parameter to avoid collision with registry's trace_id
         trace = self.registry.call(
-            trace_id, REPORT_GENERATOR, "get_trace", trace_id_filter=trace_id
+            effective_trace_id, REPORT_GENERATOR, "get_trace", trace_id_filter=effective_trace_id
         )
 
         diagnosis = ticket.get("diagnosis") or {}
@@ -171,7 +173,7 @@ class ReportGeneratorAgent:
             approver=_approver(trace),
             resolution_time=resolution_time,
             follow_ups=_follow_ups(severity),
-            trace_id=trace_id,
+            trace_id=effective_trace_id,
         )
 
         # Label as AI-generated before sending.
@@ -180,7 +182,7 @@ class ReportGeneratorAgent:
         report_out["label"] = AI_LABEL
 
         send_result = self.registry.call(
-            trace_id,
+            effective_trace_id,
             REPORT_GENERATOR,
             "send_report",
             ticket_id=ticket_id,

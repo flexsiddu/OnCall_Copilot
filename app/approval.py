@@ -591,6 +591,7 @@ class ApprovalSweeper:
 
 PageFn = Callable[[str, str], dict[str, Any]]
 ExecuteFn = Callable[..., dict[str, Any]]
+TicketCheckFn = Callable[[str], bool]
 
 
 class ApprovalGate:
@@ -615,6 +616,7 @@ class ApprovalGate:
         escalation_seconds: int = 600,
         unattended_seconds: int = 600,
         approver_keys: ApproverKeyStore | None = None,
+        ticket_check_fn: TicketCheckFn | None = None,
     ) -> None:
         if approver_keys is None:
             approver_keys = ApproverKeyStore()
@@ -632,7 +634,9 @@ class ApprovalGate:
         self.escalation_seconds = escalation_seconds
         self.unattended_seconds = unattended_seconds
         self.approver_keys = approver_keys
+        self._ticket_check_fn = ticket_check_fn
         self._sweeper = ApprovalSweeper(store, clock, self)
+        self._timeout_lock = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # Proposal evaluation (auto-execution decision)
@@ -659,36 +663,42 @@ class ApprovalGate:
         """
         import uuid
 
-        proposal_id = f"PROP-{uuid.uuid4().hex[:12]}"
-        runbook_safe = is_action_safe(action_type, runbook_content)
-        auto = runbook_allows_auto(severity, action_type, runbook_content)
+        with self._timeout_lock:
+            # Validate ticket exists if check function is provided
+            if self._ticket_check_fn is not None:
+                if not self._ticket_check_fn(ticket_id):
+                    raise ValueError(f"Ticket {ticket_id} does not exist")
 
-        proposal = Proposal(
-            proposal_id=proposal_id,
-            ticket_id=ticket_id,
-            trace_id=trace_id,
-            action_type=action_type,
-            target=target,
-            runbook_id=runbook_id,
-            risk_note=risk_note,
-            status=ProposalStatus.PENDING,
-            severity=severity,
-            runbook_safe=runbook_safe,
-            created_at=self.clock.now().isoformat(),
-        )
-        self.store.create_proposal(proposal)
-        self.store.append_audit(
-            trace_id=trace_id,
-            proposal_id=proposal_id,
-            action="proposed",
-            approver="system",
-            detail=f"severity={severity.value} runbook_safe={runbook_safe} auto={auto}",
-        )
+            proposal_id = f"PROP-{uuid.uuid4().hex[:12]}"
+            runbook_safe = is_action_safe(action_type, runbook_content)
+            auto = runbook_allows_auto(severity, action_type, runbook_content)
 
-        if auto:
-            return self._execute(proposal, approver="system", auto=True)
+            proposal = Proposal(
+                proposal_id=proposal_id,
+                ticket_id=ticket_id,
+                trace_id=trace_id,
+                action_type=action_type,
+                target=target,
+                runbook_id=runbook_id,
+                risk_note=risk_note,
+                status=ProposalStatus.PENDING,
+                severity=severity,
+                runbook_safe=runbook_safe,
+                created_at=self.clock.now().isoformat(),
+            )
+            self.store.create_proposal(proposal)
+            self.store.append_audit(
+                trace_id=trace_id,
+                proposal_id=proposal_id,
+                action="proposed",
+                approver="system",
+                detail=f"severity={severity.value} runbook_safe={runbook_safe} auto={auto}",
+            )
 
-        return proposal
+            if auto:
+                return self._execute(proposal, approver="system", auto=True)
+
+            return proposal
 
     def _execute(
         self,
@@ -752,30 +762,31 @@ class ApprovalGate:
         if approver_key is None:
             raise ValueError("Invalid approval API key")
 
-        proposal = self.store.get_proposal(proposal_id)
-        if proposal is None:
-            raise ValueError(f"Unknown proposal: {proposal_id}")
-        if proposal.status != ProposalStatus.PENDING:
-            raise ValueError(
-                f"Proposal {proposal_id} is {proposal.status.value}, not pending"
-            )
+        with self._timeout_lock:
+            proposal = self.store.get_proposal(proposal_id)
+            if proposal is None:
+                raise ValueError(f"Unknown proposal: {proposal_id}")
+            if proposal.status != ProposalStatus.PENDING:
+                raise ValueError(
+                    f"Proposal {proposal_id} is {proposal.status.value}, not pending"
+                )
 
-        # Critical tickets require a lead approver
-        if proposal.severity == Severity.CRITICAL and approver_key.role != ApproverRole.LEAD:
-            raise ValueError(
-                f"Critical severity proposals require a lead approver, "
-                f"got {approver_key.role.value}"
-            )
+            # Critical tickets require a lead approver
+            if proposal.severity == Severity.CRITICAL and approver_key.role != ApproverRole.LEAD:
+                raise ValueError(
+                    f"Critical severity proposals require a lead approver, "
+                    f"got {approver_key.role.value}"
+                )
 
-        self.store.append_audit(
-            trace_id=proposal.trace_id,
-            proposal_id=proposal_id,
-            action="approved",
-            approver=approver_key.identity,
-            approver_role=approver_key.role,
-            detail=proposal.action_type.value,
-        )
-        return self._execute(proposal, approver=approver_key.identity, auto=False)
+            self.store.append_audit(
+                trace_id=proposal.trace_id,
+                proposal_id=proposal_id,
+                action="approved",
+                approver=approver_key.identity,
+                approver_role=approver_key.role,
+                detail=proposal.action_type.value,
+            )
+            return self._execute(proposal, approver=approver_key.identity, auto=False)
 
     def reject(self, proposal_id: str, raw_key: str) -> Proposal:
         """Human rejects a pending proposal. Never executes."""
@@ -783,26 +794,27 @@ class ApprovalGate:
         if approver_key is None:
             raise ValueError("Invalid approval API key")
 
-        proposal = self.store.get_proposal(proposal_id)
-        if proposal is None:
-            raise ValueError(f"Unknown proposal: {proposal_id}")
-        if proposal.status != ProposalStatus.PENDING:
-            raise ValueError(
-                f"Proposal {proposal_id} is {proposal.status.value}, not pending"
-            )
+        with self._timeout_lock:
+            proposal = self.store.get_proposal(proposal_id)
+            if proposal is None:
+                raise ValueError(f"Unknown proposal: {proposal_id}")
+            if proposal.status != ProposalStatus.PENDING:
+                raise ValueError(
+                    f"Proposal {proposal_id} is {proposal.status.value}, not pending"
+                )
 
-        self.store.append_audit(
-            trace_id=proposal.trace_id,
-            proposal_id=proposal_id,
-            action="rejected",
-            approver=approver_key.identity,
-            approver_role=approver_key.role,
-            detail=proposal.action_type.value,
-        )
-        return self.store.decide_proposal(
-            proposal.proposal_id, ProposalStatus.REJECTED,
-            approver_key.identity, approver_key.role
-        ) or proposal
+            self.store.append_audit(
+                trace_id=proposal.trace_id,
+                proposal_id=proposal_id,
+                action="rejected",
+                approver=approver_key.identity,
+                approver_role=approver_key.role,
+                detail=proposal.action_type.value,
+            )
+            return self.store.decide_proposal(
+                proposal.proposal_id, ProposalStatus.REJECTED,
+                approver_key.identity, approver_key.role
+            ) or proposal
 
     # ------------------------------------------------------------------ #
     # Timeouts (escalation / unattended)
@@ -814,33 +826,34 @@ class ApprovalGate:
         Returns the proposals whose state changed. Uses the injectable clock
         so tests can advance time instantly. Never auto-approves.
         """
-        now = self.clock.now()
-        changed: list[Proposal] = []
-        for proposal in self.store.list_proposals(status=ProposalStatus.PENDING):
-            created = datetime.fromisoformat(proposal.created_at)
-            escalation_at = created + timedelta(seconds=self.escalation_seconds)
-            unattended_at = escalation_at + timedelta(seconds=self.unattended_seconds)
+        with self._timeout_lock:
+            now = self.clock.now()
+            changed: list[Proposal] = []
+            for proposal in self.store.list_proposals(status=ProposalStatus.PENDING):
+                created = datetime.fromisoformat(proposal.created_at)
+                escalation_at = created + timedelta(seconds=self.escalation_seconds)
+                unattended_at = escalation_at + timedelta(seconds=self.unattended_seconds)
 
-            # Always work from fresh state so an escalation and an unattended
-            # flag can both fire in a single call when time jumps past both.
-            proposal = self.store.get_proposal(proposal.proposal_id) or proposal
-            if proposal.status != ProposalStatus.PENDING:
-                continue
-
-            if not proposal.escalated and now >= escalation_at:
-                self._escalate(proposal)
-                changed.append(self.store.get_proposal(proposal.proposal_id) or proposal)
+                # Always work from fresh state so an escalation and an unattended
+                # flag can both fire in a single call when time jumps past both.
                 proposal = self.store.get_proposal(proposal.proposal_id) or proposal
+                if proposal.status != ProposalStatus.PENDING:
+                    continue
 
-            if (
-                not proposal.unattended
-                and now >= unattended_at
-                and proposal.status == ProposalStatus.PENDING
-            ):
-                self._flag_unattended(proposal)
-                changed.append(self.store.get_proposal(proposal.proposal_id) or proposal)
+                if not proposal.escalated and now >= escalation_at:
+                    self._escalate(proposal)
+                    changed.append(self.store.get_proposal(proposal.proposal_id) or proposal)
+                    proposal = self.store.get_proposal(proposal.proposal_id) or proposal
 
-        return changed
+                if (
+                    not proposal.unattended
+                    and now >= unattended_at
+                    and proposal.status == ProposalStatus.PENDING
+                ):
+                    self._flag_unattended(proposal)
+                    changed.append(self.store.get_proposal(proposal.proposal_id) or proposal)
+
+            return changed
 
     def _escalate(self, proposal: Proposal) -> None:
         """Escalate to the on-call lead and page once."""

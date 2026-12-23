@@ -86,8 +86,14 @@ class ClassifierAgent:
                 print(f"  [DEBUG] Classifier args (attempt {attempt+1}): {json.dumps(args, indent=2)[:500]}")
                 classification = Classification.model_validate(args)
                 # Low confidence is treated as High.
-                if classification.confidence < 0.5:
+                if classification.confidence < LOW_CONFIDENCE_THRESHOLD:
+                    original_severity = classification.severity
                     classification.severity = Severity.HIGH
+                    # Update reasoning to reflect the confidence-based escalation
+                    classification.reasoning = (
+                        f"Low confidence ({classification.confidence:.2f}); "
+                        f"treated as High per policy. Original: {original_severity.value} - {classification.reasoning}"
+                    )
                 print(f"  [DEBUG] Classifier output: severity={classification.severity}, confidence={classification.confidence}, reasoning={classification.reasoning}")
                 return classification
             except (ValidationError, ValueError, json.JSONDecodeError) as exc:
