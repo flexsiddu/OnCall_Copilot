@@ -236,6 +236,5 @@ export function TicketDetailPage() {
           </div>
         </div>
       )}
-    </div>
   );
 }

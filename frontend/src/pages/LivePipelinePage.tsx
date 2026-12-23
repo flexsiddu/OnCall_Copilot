@@ -128,6 +128,7 @@ export function LivePipelinePage() {
           <div>
             <p className="font-medium">Pipeline in progress...</p>
             <p className="text-sm">Waiting for triage to complete. Check back shortly.</p>
+          </div>
         </div>
       )}
 
