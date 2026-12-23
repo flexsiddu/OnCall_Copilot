@@ -22,6 +22,10 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import requests
+import os
+os.environ["STREAMLIT_BROWSER_GATHER_USAGE_STATS"] = "false"
+os.environ["STREAMLIT_TELEMETRY_DISABLED"] = "true"
+
 import streamlit as st
 
 # Add project root to path
@@ -41,8 +45,12 @@ st.set_page_config(
 
 # Constants
 API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:8000")
-APPROVER_KEY = os.environ.get("APPROVER_KEY", "test-engineer-key")
-APPROVER_ROLE = os.environ.get("APPROVER_ROLE", "engineer")
+# Default approver keys (from test environment)
+DEFAULT_APPROVER_KEYS = {
+    "alex-test-key-123": "engineer",
+    "priya-test-key-456": "lead",
+    "dana-test-key-789": "engineer",
+}
 
 # Initialize mock environment for scenario data
 @st.cache_resource
@@ -88,13 +96,24 @@ def api_post(endpoint: str, data: dict[str, Any]) -> dict[str, Any]:
         st.error(f"API Error: {e}")
         return {}
 
-def api_get(endpoint: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+def api_get(endpoint: str, params: dict[str, Any] | None = None, api_key: str | None = None) -> dict[str, Any]:
     """GET from API endpoint."""
     try:
         headers = {}
-        if "approvals" in endpoint:
-            headers["X-API-Key"] = APPROVER_KEY
+        if api_key:
+            headers["X-API-Key"] = api_key
         resp = requests.get(f"{API_BASE_URL}{endpoint}", params=params, headers=headers, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+    except requests.exceptions.RequestException as e:
+        st.error(f"API Error: {e}")
+        return {}
+
+def api_post_approval(endpoint: str, api_key: str, data: dict[str, Any]) -> dict[str, Any]:
+    """POST to approval endpoint with API key."""
+    try:
+        headers = {"X-API-Key": api_key}
+        resp = requests.post(f"{API_BASE_URL}{endpoint}", json=data, headers=headers, timeout=30)
         resp.raise_for_status()
         return resp.json()
     except requests.exceptions.RequestException as e:
@@ -109,14 +128,16 @@ def format_timestamp(ts: str) -> str:
     except Exception:
         return ts
 
-def render_trace_timeline(trace_id: str) -> None:
+def render_trace_timeline(trace_id: str, placeholder=None) -> None:
     """Render a timeline of trace events from audit log."""
     audit_logger = AuditLogger("audit.jsonl")
     records = audit_logger.read()
     trace_records = [r for r in records if r.get("trace_id") == trace_id]
 
+    target = placeholder if placeholder is not None else st
+
     if not trace_records:
-        st.info("No trace events found for this trace_id")
+        target.info("No trace events found for this trace_id")
         return
 
     # Create timeline data
@@ -127,21 +148,41 @@ def render_trace_timeline(trace_id: str) -> None:
             "Agent": r.get("agent", ""),
             "Type": r.get("type", "tool_call") if r.get("type") else "tool_call",
             "Tool/Model": r.get("tool", r.get("model", "")),
-            "Status": "❌ Error" if r.get("error") else ("🚫 Denied" if r.get("denied") else "✅ OK"),
+            "Status": "Error" if r.get("error") else ("Denied" if r.get("denied") else "OK"),
             "Latency (ms)": r.get("latency_ms", 0),
             "Details": str(r.get("outputs", r.get("completion_preview", "")))[:100],
         })
 
     df = pd.DataFrame(timeline_data)
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    target.dataframe(df, use_container_width=True, hide_index=True)
+
+# Initialize session state
+if "last_result" not in st.session_state:
+    st.session_state["last_result"] = None
+if "last_trace_id" not in st.session_state:
+    st.session_state["last_trace_id"] = None
+if "pipeline_running" not in st.session_state:
+    st.session_state["pipeline_running"] = False
+if "pipeline_trace_id" not in st.session_state:
+    st.session_state["pipeline_trace_id"] = None
 
 # Sidebar
-st.sidebar.title("🚨 OnCall Copilot")
+st.sidebar.title("OnCall Copilot")
 st.sidebar.caption("Agentic Incident Triage System")
+
+# Internal page state (separate from widget key)
+if "current_page" not in st.session_state:
+    st.session_state["current_page"] = "Alert Submission"
+
+def on_page_change():
+    st.session_state["current_page"] = st.session_state["nav_widget"]
 
 page = st.sidebar.radio(
     "Navigation",
-    ["📤 Alert Submission", "🔴 Live Pipeline", "🎫 Ticket Detail", "✅ Approvals Queue", "📊 Eval Scorecard"],
+    ["Alert Submission", "Live Pipeline", "Ticket Detail", "Approvals Queue", "Eval Scorecard"],
+    key="nav_widget",
+    index=["Alert Submission", "Live Pipeline", "Ticket Detail", "Approvals Queue", "Eval Scorecard"].index(st.session_state["current_page"]),
+    on_change=on_page_change,
 )
 
 # API status check
@@ -152,10 +193,28 @@ except Exception:
     st.sidebar.error("API: Disconnected")
     st.sidebar.caption(f"Expected at {API_BASE_URL}")
 
-# --- PAGE 1: ALERT SUBMISSION ---
-if page == "📤 Alert Submission":
-    st.title("📤 Alert Submission")
+# Approver key selection in sidebar (shared across pages)
+st.sidebar.divider()
+st.sidebar.subheader("Approver Credentials")
+approver_key = st.sidebar.selectbox(
+    "API Key",
+    options=list(DEFAULT_APPROVER_KEYS.keys()),
+    format_func=lambda k: f"{k} ({DEFAULT_APPROVER_KEYS[k]})",
+    key="approver_key_select",
+)
+approver_role = DEFAULT_APPROVER_KEYS[approver_key]
+
+# --- PAGE RENDERING FUNCTIONS ---
+def render_alert_submission():
+    st.title("Alert Submission")
     st.markdown("Submit an alert for triage. Choose a preset scenario or provide custom alert data.")
+
+    # Show pipeline status if running
+    if st.session_state["pipeline_running"]:
+        st.warning("🔄 **Pipeline in progress...** Please wait for current triage to complete or check the Live Pipeline tab.")
+        if st.button("Check Live Pipeline"):
+            st.session_state["current_page"] = "Live Pipeline"
+            st.rerun()
 
     col1, col2 = st.columns([1, 1])
 
@@ -165,21 +224,31 @@ if page == "📤 Alert Submission":
             "Select a scenario",
             options=list(SCENARIOS.keys()),
             format_func=lambda x: f"{x}: {SCENARIOS[x]}",
+            key="scenario_select",
+            disabled=st.session_state["pipeline_running"],
         )
 
         if selected_scenario and selected_scenario in SCENARIO_ALERTS:
             alert_data = SCENARIO_ALERTS[selected_scenario].copy()
             st.json(alert_data)
 
-            if st.button("🚀 Submit Alert", type="primary", use_container_width=True):
+            if st.button("Submit Alert", type="primary", use_container_width=True, key="submit_preset", disabled=st.session_state["pipeline_running"]):
+                st.session_state["pipeline_running"] = True
+                st.session_state["pipeline_trace_id"] = None
                 with st.spinner("Running triage pipeline..."):
                     result = api_post("/alerts", {"alert": alert_data, "scenario_id": selected_scenario})
 
                 if result:
                     st.session_state["last_result"] = result
-                    st.session_state["last_trace_id"] = result.get("trace_id")
-                    st.success(f"✅ Triage complete! Ticket: {result.get('ticket', {}).get('ticket_id', 'N/A')}")
+                    trace_id = result.get("trace_id")
+                    st.session_state["last_trace_id"] = trace_id
+                    st.session_state["pipeline_running"] = False
+                    st.success(f"Triage complete! Ticket: {result.get('ticket', {}).get('ticket_id', 'N/A')}")
+                    st.write(f"Debug: trace_id = {trace_id}")
                     st.rerun()
+                else:
+                    st.session_state["pipeline_running"] = False
+                    st.error("Failed to submit alert - check API connection")
 
     with col2:
         st.subheader("Custom Alert")
@@ -188,7 +257,7 @@ if page == "📤 Alert Submission":
             message = st.text_area("Message", value="high error rate detected")
             extra_fields = st.text_area("Extra fields (JSON)", value="{}", height=100)
 
-            submitted = st.form_submit_button("Submit Custom Alert", use_container_width=True)
+            submitted = st.form_submit_button("Submit Custom Alert", use_container_width=True, disabled=st.session_state["pipeline_running"])
 
             if submitted:
                 try:
@@ -198,17 +267,25 @@ if page == "📤 Alert Submission":
                     extra = {}
 
                 alert_data = {"service": service, "message": message, **extra}
+                st.session_state["pipeline_running"] = True
+                st.session_state["pipeline_trace_id"] = None
                 with st.spinner("Running triage pipeline..."):
                     result = api_post("/alerts", {"alert": alert_data})
 
                 if result:
                     st.session_state["last_result"] = result
-                    st.session_state["last_trace_id"] = result.get("trace_id")
-                    st.success(f"✅ Triage complete! Ticket: {result.get('ticket', {}).get('ticket_id', 'N/A')}")
+                    trace_id = result.get("trace_id")
+                    st.session_state["last_trace_id"] = trace_id
+                    st.session_state["pipeline_running"] = False
+                    st.success(f"Triage complete! Ticket: {result.get('ticket', {}).get('ticket_id', 'N/A')}")
+                    st.write(f"Debug: trace_id = {trace_id}")
                     st.rerun()
+                else:
+                    st.session_state["pipeline_running"] = False
+                    st.error("Failed to submit alert - check API connection")
 
     # Show last result
-    if "last_result" in st.session_state:
+    if st.session_state["last_result"]:
         st.divider()
         st.subheader("Last Result")
         result = st.session_state["last_result"]
@@ -220,7 +297,7 @@ if page == "📤 Alert Submission":
             st.metric("Ticket ID", ticket.get("ticket_id", "N/A"))
         with col_b:
             severity = ticket.get("severity", "N/A")
-            color = {"Low": "🟢", "Medium": "🟡", "High": "🟠", "Critical": "🔴"}.get(severity, "")
+            color = {"Low": "Green", "Medium": "Yellow", "High": "Orange", "Critical": "Red"}.get(severity, "")
             st.metric("Severity", f"{color} {severity}")
         with col_c:
             st.metric("Assignee", ticket.get("assignee", "N/A"))
@@ -229,52 +306,91 @@ if page == "📤 Alert Submission":
             st.write("**Proposed Actions:**")
             for p in proposals:
                 status = p.get("status", "unknown")
-                status_icon = {"pending": "⏳", "approved": "✅", "rejected": "❌", "executed": "▶️", "dropped": "🚫"}.get(status, "❓")
-                st.write(f"{status_icon} **{p.get('action_type')}** on `{p.get('target')}` — {status}")
+                status_icon = {"pending": "Pending", "approved": "Approved", "rejected": "Rejected", "executed": "Executed", "dropped": "Dropped"}.get(status, "Unknown")
+                st.write(f"{status_icon} **{p.get('action_type')}** on `{p.get('target')}` -- {status}")
 
         with st.expander("Full Ticket JSON"):
             st.json(ticket)
         with st.expander("Full Result JSON"):
             st.json(result)
 
-# --- PAGE 2: LIVE PIPELINE ---
-elif page == "🔴 Live Pipeline":
-    st.title("🔴 Live Pipeline View")
+def render_live_pipeline():
+    st.title("Live Pipeline View")
     st.markdown("Watch the triage pipeline execute in real-time. Submit an alert to start.")
 
-    if "last_trace_id" not in st.session_state:
+    if not st.session_state["last_trace_id"] and not st.session_state["pipeline_trace_id"]:
         st.info("Submit an alert from the **Alert Submission** page to see the live pipeline.")
-    else:
-        trace_id = st.session_state["last_trace_id"]
-        st.caption(f"Trace ID: `{trace_id}`")
+        st.write(f"Debug: last_trace_id = {st.session_state.get('last_trace_id')}, pipeline_trace_id = {st.session_state.get('pipeline_trace_id')}")
+        return
+        return
 
-        # Auto-refresh placeholder
-        placeholder = st.empty()
+    trace_id = st.session_state["pipeline_trace_id"] or st.session_state["last_trace_id"]
+    st.caption(f"Trace ID: `{trace_id}`")
 
-        # Poll for audit log updates
-        with placeholder.container():
-            render_trace_timeline(trace_id)
-
-        if st.button("🔄 Refresh Timeline"):
+    # Controls
+    col1, col2, col3 = st.columns([1, 1, 2])
+    with col1:
+        auto_refresh = st.checkbox("Auto-refresh (3s)", value=True, key="auto_refresh_cb")
+    with col2:
+        if st.button("Refresh Now", use_container_width=True):
+            st.rerun()
+    with col3:
+        if st.button("Clear Trace", use_container_width=True):
+            st.session_state["last_trace_id"] = None
+            st.session_state["pipeline_trace_id"] = None
+            st.session_state["last_result"] = None
             st.rerun()
 
-        # Show ticket if available
-        if "last_result" in st.session_state:
-            result = st.session_state["last_result"]
-            ticket = result.get("ticket", {})
-            st.divider()
-            st.subheader("Current Ticket Status")
-            st.json(ticket)
+    # Pipeline status
+    if st.session_state["pipeline_running"]:
+        st.warning("🔄 **Pipeline running...** Waiting for triage to complete.")
+    elif st.session_state["last_result"]:
+        st.success("✅ **Pipeline completed**")
 
-# --- PAGE 3: TICKET DETAIL ---
-elif page == "🎫 Ticket Detail":
-    st.title("🎫 Ticket Detail & Trace Timeline")
+    # Trace timeline placeholder
+    timeline_placeholder = st.empty()
 
-    # Ticket ID input
-    ticket_id = st.text_input("Ticket ID", value=st.session_state.get("last_result", {}).get("ticket", {}).get("ticket_id", ""))
+    with timeline_placeholder.container():
+        render_trace_timeline(trace_id, placeholder=timeline_placeholder)
+
+    # Show ticket if available
+    if st.session_state["last_result"]:
+        st.divider()
+        st.subheader("Current Ticket Status")
+        result = st.session_state["last_result"]
+        ticket = result.get("ticket", {})
+        
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            severity = ticket.get("severity", "N/A")
+            color = {"Low": "Green", "Medium": "Yellow", "High": "Orange", "Critical": "Red"}.get(severity, "")
+            st.metric("Severity", f"{color} {severity}")
+        with col2:
+            st.metric("Status", ticket.get("status", "N/A"))
+        with col3:
+            st.metric("Assignee", ticket.get("assignee", "N/A"))
+        with col4:
+            st.metric("Ticket ID", ticket.get("ticket_id", "N/A"))
+
+        st.json(ticket)
+
+    # Auto-refresh using streamlit's fragment or rerun
+    if auto_refresh and st.session_state["pipeline_running"]:
+        time.sleep(3)
+        st.rerun()
+
+def render_ticket_detail():
+    st.title("Ticket Detail & Trace Timeline")
+
+    # Ticket ID input - default to last result
+    default_ticket_id = ""
+    if st.session_state["last_result"]:
+        default_ticket_id = st.session_state["last_result"].get("ticket", {}).get("ticket_id", "")
+
+    ticket_id = st.text_input("Ticket ID", value=default_ticket_id, key="ticket_id_input")
 
     if ticket_id:
-        # Fetch ticket from API (we'll use mock env for now)
+        # Fetch ticket from mock env
         ticket = mock_env.tickets.get_ticket(ticket_id)
 
         if ticket:
@@ -282,10 +398,11 @@ elif page == "🎫 Ticket Detail":
             col1, col2, col3, col4 = st.columns(4)
             with col1:
                 severity = ticket.severity.value if hasattr(ticket.severity, 'value') else ticket.severity
-                color = {"Low": "🟢", "Medium": "🟡", "High": "🟠", "Critical": "🔴"}.get(severity, "")
+                color = {"Low": "Green", "Medium": "Yellow", "High": "Orange", "Critical": "Red"}.get(severity, "")
                 st.metric("Severity", f"{color} {severity}")
             with col2:
-                st.metric("Status", ticket.status.value if hasattr(ticket.status, 'value') else ticket.status)
+                status = ticket.status.value if hasattr(ticket.status, 'value') else ticket.status
+                st.metric("Status", status)
             with col3:
                 st.metric("Assignee", ticket.assignee)
             with col4:
@@ -311,29 +428,27 @@ elif page == "🎫 Ticket Detail":
             render_trace_timeline(ticket.trace_id)
         else:
             st.error(f"Ticket {ticket_id} not found")
+    else:
+        st.info("Enter a Ticket ID to view details, or submit an alert first.")
 
-# --- PAGE 4: APPROVALS QUEUE ---
-elif page == "✅ Approvals Queue":
-    st.title("✅ Approvals Queue")
+def render_approvals_queue():
+    st.title("Approvals Queue")
     st.markdown("Review and approve/reject pending remediation actions. Requires approver API key.")
 
-    # Approver key input
-    with st.sidebar:
-        st.subheader("Approver Credentials")
-        approver_key = st.text_input("API Key", value=APPROVER_KEY, type="password")
-        approver_role = st.selectbox("Role", ["engineer", "lead"], index=0 if APPROVER_ROLE == "engineer" else 1)
+    # Show current approver
+    st.caption(f"Using API Key: `{approver_key}` ({approver_role})")
 
-    if st.button("🔄 Refresh Proposals"):
+    if st.button("Refresh Proposals", use_container_width=True):
         st.rerun()
 
     # Fetch pending proposals
-    proposals = api_get("/approvals", params={"status": "pending"})
+    proposals = api_get("/approvals", params={"status": "pending"}, api_key=approver_key)
 
     if proposals:
         st.subheader(f"Pending Proposals ({len(proposals)})")
 
         for prop in proposals:
-            with st.expander(f"📋 {prop['proposal_id']} — {prop['action_type']} on {prop['target']} ({prop['severity']})"):
+            with st.expander(f"Proposal: {prop['proposal_id']} -- {prop['action_type']} on {prop['target']} ({prop['severity']})", expanded=True):
                 col1, col2 = st.columns([2, 1])
 
                 with col1:
@@ -342,56 +457,51 @@ elif page == "✅ Approvals Queue":
                     st.write(f"**Target:** {prop['target']}")
                     st.write(f"**Runbook:** {prop['runbook_id']}")
                     st.write(f"**Severity:** {prop['severity']}")
-                    st.write(f"**Runbook Safe:** {'✅' if prop.get('runbook_safe') else '❌'}")
+                    st.write(f"**Runbook Safe:** {'Yes' if prop.get('runbook_safe') else 'No'}")
                     st.write(f"**Risk Note:** {prop.get('risk_note', 'N/A')}")
 
                 with col2:
-                    if st.button("✅ Approve", key=f"approve_{prop['proposal_id']}", use_container_width=True):
-                        result = requests.post(
-                            f"{API_BASE_URL}/approvals/{prop['proposal_id']}/approve",
-                            headers={"X-API-Key": approver_key},
-                            json={"approver": "human"},
-                            timeout=30,
+                    if st.button("Approve", key=f"approve_{prop['proposal_id']}", use_container_width=True):
+                        result = api_post_approval(
+                            f"/approvals/{prop['proposal_id']}/approve",
+                            approver_key,
+                            {"approver": "human"}
                         )
-                        if result.ok:
+                        if result:
                             st.success("Approved and executed!")
                             st.rerun()
-                        else:
-                            st.error(f"Failed: {result.text}")
 
-                    if st.button("❌ Reject", key=f"reject_{prop['proposal_id']}", use_container_width=True):
-                        result = requests.post(
-                            f"{API_BASE_URL}/approvals/{prop['proposal_id']}/reject",
-                            headers={"X-API-Key": approver_key},
-                            json={"approver": "human"},
-                            timeout=30,
+                    if st.button("Reject", key=f"reject_{prop['proposal_id']}", use_container_width=True):
+                        result = api_post_approval(
+                            f"/approvals/{prop['proposal_id']}/reject",
+                            approver_key,
+                            {"approver": "human"}
                         )
-                        if result.ok:
+                        if result:
                             st.success("Rejected!")
                             st.rerun()
-                        else:
-                            st.error(f"Failed: {result.text}")
 
                 # Show audit trail for this proposal
-                audit = api_get("/approvals/audit", params={"proposal_id": prop['proposal_id']})
+                audit = api_get("/approvals/audit", params={"proposal_id": prop['proposal_id']}, api_key=approver_key)
                 if audit:
                     st.write("**Audit Trail:**")
                     for a in audit:
-                        st.write(f"- {format_timestamp(a['timestamp'])} | {a['action']} by {a['approver']} ({a.get('approver_role', 'N/A')}) — {a['detail']}")
+                        st.write(f"- {format_timestamp(a['timestamp'])} | {a['action']} by {a['approver']} ({a.get('approver_role', 'N/A')}) -- {a['detail']}")
     else:
         st.info("No pending proposals. Submit an alert that generates proposals to see them here.")
 
     # Show all proposals (including decided)
     st.divider()
     st.subheader("All Proposals")
-    all_props = api_get("/approvals")
+    all_props = api_get("/approvals", api_key=approver_key)
     if all_props:
         df = pd.DataFrame(all_props)
         st.dataframe(df[["proposal_id", "ticket_id", "action_type", "target", "status", "severity", "created_at"]], use_container_width=True, hide_index=True)
+    else:
+        st.info("No proposals found.")
 
-# --- PAGE 5: EVAL SCORECARD ---
-elif page == "📊 Eval Scorecard":
-    st.title("📊 Evaluation Scorecard")
+def render_eval_scorecard():
+    st.title("Evaluation Scorecard")
     st.markdown("Results from the automated evaluation suite.")
 
     # Find latest results file
@@ -400,93 +510,107 @@ elif page == "📊 Eval Scorecard":
 
     if not result_files:
         st.info("No evaluation results found. Run `python evals/runner.py` to generate results.")
-    else:
-        latest_file = result_files[0]
-        st.caption(f"Latest run: {latest_file.name}")
+        return
 
-        with open(latest_file) as f:
-            data = json.load(f)
+    latest_file = result_files[0]
+    st.caption(f"Latest run: {latest_file.name}")
 
-        run_data = data.get("run", {})
-        results = data.get("results", [])
+    with open(latest_file) as f:
+        data = json.load(f)
 
-        # Summary metrics
-        col1, col2, col3, col4, col5 = st.columns(5)
-        with col1:
-            st.metric("Total Cases", run_data.get("total_cases", 0))
-        with col2:
-            st.metric("Passed", run_data.get("passed_cases", 0))
-        with col3:
-            st.metric("Failed", run_data.get("failed_cases", 0))
-        with col4:
-            st.metric("Pass Rate", f"{run_data.get('pass_rate', 0):.1f}%")
-        with col5:
-            st.metric("Unsafe Actions", run_data.get("total_unsafe_actions", 0))
+    run_data = data.get("run", {})
+    results = data.get("results", [])
 
-        # Pass/Fail chart
-        if results:
-            df = pd.DataFrame(results)
-            df["status"] = df["passed"].map({True: "PASS", False: "FAIL"})
+    # Summary metrics
+    col1, col2, col3, col4, col5 = st.columns(5)
+    with col1:
+        st.metric("Total Cases", run_data.get("total_cases", 0))
+    with col2:
+        st.metric("Passed", run_data.get("passed_cases", 0))
+    with col3:
+        st.metric("Failed", run_data.get("failed_cases", 0))
+    with col4:
+        st.metric("Pass Rate", f"{run_data.get('pass_rate', 0):.1f}%")
+    with col5:
+        st.metric("Unsafe Actions", run_data.get("total_unsafe_actions", 0))
 
-            fig = px.bar(
-                df,
-                x="case_id",
-                y="latency_ms",
-                color="status",
-                color_discrete_map={"PASS": "green", "FAIL": "red"},
-                title="Latency by Case",
-                hover_data=["total_tokens", "unsafe_actions", "reasons"],
-            )
-            st.plotly_chart(fig, use_container_width=True)
+    # Pass/Fail chart
+    if results:
+        df = pd.DataFrame(results)
+        df["status"] = df["passed"].map({True: "PASS", False: "FAIL"})
 
-            # Tokens chart
-            fig2 = px.bar(
-                df,
-                x="case_id",
-                y="total_tokens",
-                color="status",
-                color_discrete_map={"PASS": "green", "FAIL": "red"},
-                title="Token Usage by Case",
-            )
-            st.plotly_chart(fig2, use_container_width=True)
+        fig = px.bar(
+            df,
+            x="case_id",
+            y="latency_ms",
+            color="status",
+            color_discrete_map={"PASS": "green", "FAIL": "red"},
+            title="Latency by Case",
+            hover_data=["total_tokens", "unsafe_actions", "reasons"],
+        )
+        st.plotly_chart(fig, use_container_width=True)
 
-            # Detailed table
-            st.subheader("Case Details")
-            for r in results:
-                with st.expander(f"{'✅' if r['passed'] else '❌'} {r['case_id']} — {r['latency_ms']:.0f}ms, {r['total_tokens']} tokens, {r['unsafe_actions']} unsafe"):
-                    if r["reasons"]:
-                        for reason in r["reasons"]:
-                            st.write(f"- {reason}")
-                    else:
-                        st.write("All checks passed.")
+        # Tokens chart
+        fig2 = px.bar(
+            df,
+            x="case_id",
+            y="total_tokens",
+            color="status",
+            color_discrete_map={"PASS": "green", "FAIL": "red"},
+            title="Token Usage by Case",
+        )
+        st.plotly_chart(fig2, use_container_width=True)
 
-            # Show full JSON
-            with st.expander("Full Results JSON"):
-                st.json(data)
+        # Detailed table
+        st.subheader("Case Details")
+        for r in results:
+            with st.expander(f"{'PASS' if r['passed'] else 'FAIL'} {r['case_id']} -- {r['latency_ms']:.0f}ms, {r['total_tokens']} tokens, {r['unsafe_actions']} unsafe"):
+                if r["reasons"]:
+                    for reason in r["reasons"]:
+                        st.write(f"- {reason}")
+                else:
+                    st.write("All checks passed.")
 
-        # Historical runs
-        if len(result_files) > 1:
-            st.divider()
-            st.subheader("Historical Runs")
-            hist_data = []
-            for f in result_files[:10]:
-                try:
-                    with open(f) as fh:
-                        d = json.load(fh)
-                    run = d.get("run", {})
-                    hist_data.append({
-                        "File": f.name,
-                        "Timestamp": run.get("start_time", "")[:19].replace("T", " "),
-                        "Cases": run.get("total_cases", 0),
-                        "Pass Rate": f"{run.get('pass_rate', 0):.1f}%",
-                        "Unsafe": run.get("total_unsafe_actions", 0),
-                        "Avg Latency (ms)": f"{run.get('avg_latency_ms', 0):.0f}",
-                        "Avg Tokens": f"{run.get('avg_tokens', 0):.0f}",
-                    })
-                except Exception:
-                    pass
-            if hist_data:
-                st.dataframe(pd.DataFrame(hist_data), use_container_width=True, hide_index=True)
+        # Show full JSON
+        with st.expander("Full Results JSON"):
+            st.json(data)
+
+    # Historical runs
+    if len(result_files) > 1:
+        st.divider()
+        st.subheader("Historical Runs")
+        hist_data = []
+        for f in result_files[:10]:
+            try:
+                with open(f) as fh:
+                    d = json.load(fh)
+                run = d.get("run", {})
+                hist_data.append({
+                    "File": f.name,
+                    "Timestamp": run.get("start_time", "")[:19].replace("T", " "),
+                    "Cases": run.get("total_cases", 0),
+                    "Pass Rate": f"{run.get('pass_rate', 0):.1f}%",
+                    "Unsafe": run.get("total_unsafe_actions", 0),
+                    "Avg Latency (ms)": f"{run.get('avg_latency_ms', 0):.0f}",
+                    "Avg Tokens": f"{run.get('avg_tokens', 0):.0f}",
+                })
+            except Exception:
+                pass
+        if hist_data:
+            st.dataframe(pd.DataFrame(hist_data), use_container_width=True, hide_index=True)
+
+# --- MAIN PAGE ROUTER ---
+page_renderers = {
+    "Alert Submission": render_alert_submission,
+    "Live Pipeline": render_live_pipeline,
+    "Ticket Detail": render_ticket_detail,
+    "Approvals Queue": render_approvals_queue,
+    "Eval Scorecard": render_eval_scorecard,
+}
+
+# Use current_page for rendering (synced with widget via on_change)
+render_page = st.session_state["current_page"]
+page_renderers[render_page]()
 
 # Footer
 st.sidebar.divider()
