@@ -7,6 +7,10 @@ interface AppContextType {
   health: HealthResponse | null;
   loadingHealth: boolean;
   lastResult: TriageResult | null;
+  pipelineRunning: boolean;
+  setPipelineRunning: (running: boolean) => void;
+  pipelineTraceId: string | null;
+  setPipelineTraceId: (id: string | null) => void;
   approverKey: string;
   setApproverKey: (key: string) => void;
   approveProposal: (id: string) => Promise<void>;
@@ -21,6 +25,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [loadingHealth, setLoadingHealth] = useState(true);
   const [lastResult, setLastResult] = useState<TriageResult | null>(null);
+  const [pipelineRunning, setPipelineRunning] = useState(false);
+  const [pipelineTraceId, setPipelineTraceId] = useState<string | null>(null);
   const [approverKey, setApproverKey] = useState('alex-test-key-123');
 
   const refreshHealth = async () => {
@@ -68,6 +74,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         health,
         loadingHealth,
         lastResult,
+        pipelineRunning,
+        setPipelineRunning,
+        pipelineTraceId,
+        setPipelineTraceId,
         approverKey,
         setApproverKey,
         approveProposal,

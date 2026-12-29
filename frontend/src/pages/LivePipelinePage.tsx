@@ -1,12 +1,22 @@
 import React, { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useApp, apiMethods } from '../context/AppContext';
-import type { TriageResult, Proposal } from '../services/api';
-import { Loader2, CheckCircle, XCircle, Clock, RefreshCw, Trash2, ChevronDown, ChevronUp } from 'lucide-react';
-import { cn, formatTimestamp, getSeverityClass, getStatusClass, getSeverityIcon } from '../lib/utils';
+import { Loader2, CheckCircle, RefreshCw, Trash2, ChevronDown, ExternalLink } from 'lucide-react';
+import { cn, getSeverityClass, getSeverityIcon } from '../lib/utils';
+
+interface TraceEvent {
+  time: string;
+  agent: string;
+  type: string;
+  status: string;
+  details: string;
+  timestamp: string;
+}
 
 export function LivePipelinePage() {
   const { lastResult, pipelineRunning, pipelineTraceId, setPipelineTraceId } = useApp();
-  const [traceEvents, setTraceEvents] = useState<unknown[]>([]);
+  const navigate = useNavigate();
+  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [expandedEvents, setExpandedEvents] = useState<Set<number>>(new Set());
@@ -15,21 +25,35 @@ export function LivePipelinePage() {
 
   useEffect(() => {
     if (traceId) {
-      fetchTrace(traceId);
+      fetchTrace();
     }
   }, [traceId]);
 
   useEffect(() => {
     if (!autoRefresh || !pipelineRunning || !traceId) return;
-    const interval = setInterval(() => fetchTrace(traceId), 3000);
+    const interval = setInterval(() => fetchTrace(), 3000);
     return () => clearInterval(interval);
   }, [autoRefresh, pipelineRunning, traceId]);
 
-  const fetchTrace = async (id: string) => {
+  const fetchTrace = async () => {
     try {
       setLoading(true);
-      const response = await fetch('/api/mock/system/state'); // We'll need a proper trace endpoint
-      // For now, we'll use a placeholder
+      const state = await apiMethods.getSystemState();
+      const executions = state.executions || [];
+      // Map executions to trace events sorted by timestamp (newest first)
+      const events = executions
+        .map((e: any) => ({
+          time: e.timestamp ? new Date(e.timestamp).toLocaleTimeString('en-US', { hour12: false }) : '--:--:--',
+          agent: 'Approval Gate',
+          type: e.action_type || 'action',
+          status: e.status || 'OK',
+          details: `${e.action_type} on ${e.target}${
+            e.runbook_id ? ` (runbook: ${e.runbook_id})` : ''
+          }`,
+          timestamp: e.timestamp || '',
+        }))
+        .sort((a: any, b: any) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+      setTraceEvents(events);
     } catch (e) {
       console.error('Failed to fetch trace:', e);
     } finally {
@@ -50,18 +74,6 @@ export function LivePipelinePage() {
     );
   }
 
-  // For demo, we'll show a mock trace timeline
-  const mockEvents = [
-    { time: '10:30:15.123', agent: 'Input Guard', type: 'sanitize', status: 'OK', details: 'Alert sanitized, no injections found' },
-    { time: '10:30:16.456', agent: 'Classifier Agent', type: 'model_call', status: 'OK', details: 'Severity: High, Confidence: 0.88' },
-    { time: '10:30:18.789', agent: 'Diagnosis Agent', type: 'get_logs', status: 'OK', details: 'Fetched 15 log entries' },
-    { time: '10:30:20.012', agent: 'Diagnosis Agent', type: 'get_metrics', status: 'OK', details: 'DB connections at 93%' },
-    { time: '10:30:22.345', agent: 'Diagnosis Agent', type: 'search_runbooks', status: 'OK', details: 'Found: db-connection-pool' },
-    { time: '10:30:24.567', agent: 'Diagnosis Agent', type: 'propose_action', status: 'OK', details: 'Proposed: restart_instance on api-1' },
-    { time: '10:30:26.789', agent: 'Ticket Creator', type: 'create_ticket', status: 'OK', details: 'Created TKT-0001, assigned to Alex Kim' },
-    { time: '10:30:28.901', agent: 'Approval Gate', type: 'evaluate', status: 'OK', details: 'Proposal pending (High severity)' },
-  ];
-
   const toggleExpand = (index: number) => {
     setExpandedEvents(prev => {
       const next = new Set(prev);
@@ -77,6 +89,14 @@ export function LivePipelinePage() {
         <div>
           <h1 className="page-title">Live Pipeline</h1>
           <p className="page-subtitle">Trace ID: <code className="bg-slate-800 px-2 py-1 rounded text-sm">{traceId}</code></p>
+          {lastResult && (
+            <button
+              onClick={() => navigate(`/tickets?id=${lastResult.ticket.ticket_id}`)}
+              className="mt-2 btn btn-secondary btn-sm"
+            >
+              <ExternalLink className="w-3 h-3 mr-1" /> View Ticket Details
+            </button>
+          )}
         </div>
         <div className="flex items-center gap-3 ml-auto">
           <label className="flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
@@ -101,7 +121,7 @@ export function LivePipelinePage() {
             </span>
           )}
           <button
-            onClick={() => fetchTrace(traceId)}
+            onClick={() => fetchTrace()}
             disabled={loading}
             className="btn btn-secondary btn-sm"
           >
@@ -111,7 +131,6 @@ export function LivePipelinePage() {
           <button
             onClick={() => {
               setPipelineTraceId(null);
-              // Note: In real app, we'd clear session state via context
             }}
             className="btn btn-secondary btn-sm"
           >
@@ -146,10 +165,15 @@ export function LivePipelinePage() {
       <div className="card">
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-semibold">Trace Timeline</h2>
-          <span className="text-sm text-slate-400">{mockEvents.length} events</span>
+          <span className="text-sm text-slate-400">{traceEvents.length} events</span>
         </div>
+        {traceEvents.length === 0 && (
+          <div className="text-center py-8 text-slate-400">
+            <p>No trace events yet. Submit an alert to see pipeline activity here.</p>
+          </div>
+        )}
         <div className="space-y-1 max-h-96 overflow-y-auto">
-          {mockEvents.map((event, index) => (
+          {traceEvents.map((event, index) => (
             <div
               key={index}
               className={cn(

@@ -18,7 +18,7 @@ const SCENARIOS: { id: string; name: string }[] = [
 ];
 
 export function AlertSubmissionPage() {
-  const { lastResult, setLastResult, pipelineRunning, setPipelineRunning, pipelineTraceId } = useApp();
+  const { lastResult, setLastResult, pipelineRunning, setPipelineRunning, pipelineTraceId, setPipelineTraceId } = useApp();
   const [selectedScenario, setSelectedScenario] = useState('EVAL-001');
   const [customAlert, setCustomAlert] = useState<Alert>({ service: 'api', message: 'high error rate detected' });
   const [extraFields, setExtraFields] = useState('{}');
@@ -59,6 +59,7 @@ export function AlertSubmissionPage() {
       const alert = scenarioAlerts[selectedScenario] || { service: 'api', message: 'alert' };
       const result = await apiMethods.submitAlert({ alert, scenario_id: selectedScenario });
       setLastResult(result);
+      setPipelineTraceId(result.trace_id);
       setPipelineRunning(false);
     } catch (err) {
       console.error('Submit failed:', err);
@@ -88,6 +89,7 @@ export function AlertSubmissionPage() {
       const alertData = { ...customAlert, ...extra };
       const result = await apiMethods.submitAlert({ alert: alertData });
       setLastResult(result);
+      setPipelineTraceId(result.trace_id);
       setPipelineRunning(false);
     } catch (err) {
       console.error('Submit failed:', err);

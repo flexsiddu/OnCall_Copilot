@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Routes, Route, Outlet } from 'react-router-dom';
 import { AppProvider } from './context/AppContext';
-import { Sidebar } from './Sidebar';
+import { Sidebar } from './components/Sidebar';
 import { cn } from './lib/utils';
 
 function Layout() {
@@ -25,17 +25,15 @@ function Layout() {
 function App() {
   return (
     <AppProvider>
-      <Layout>
-        <Routes>
-          <Route path="/" element={<Outlet />}>
-            <Route index element={<AlertSubmissionPage />} />
-            <Route path="pipeline" element={<LivePipelinePage />} />
-            <Route path="tickets" element={<TicketDetailPage />} />
-            <Route path="approvals" element={<ApprovalsQueuePage />} />
-            <Route path="eval" element={<EvalScorecardPage />} />
-          </Route>
-        </Routes>
-      </Layout>
+      <Routes>
+        <Route path="/" element={<Layout />}>
+          <Route index element={<AlertSubmissionPage />} />
+          <Route path="pipeline" element={<LivePipelinePage />} />
+          <Route path="tickets" element={<TicketDetailPage />} />
+          <Route path="approvals" element={<ApprovalsQueuePage />} />
+          <Route path="eval" element={<EvalScorecardPage />} />
+        </Route>
+      </Routes>
     </AppProvider>
   );
 }

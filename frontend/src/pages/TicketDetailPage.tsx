@@ -1,22 +1,25 @@
 import React, { useState, useEffect } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useApp, apiMethods } from '../context/AppContext';
-import type { Ticket, Diagnosis } from '../services/api';
+import type { Ticket } from '../services/api';
 import { Loader2, Search, FileText, User, AlertTriangle, Clock, Info } from 'lucide-react';
-import { cn, formatDateTime, getSeverityClass, getSeverityIcon, truncate } from '../lib/utils';
+import { cn, formatDateTime, getSeverityClass, getSeverityIcon, getStatusClass } from '../lib/utils';
 
 export function TicketDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { lastResult } = useApp();
   const [ticketId, setTicketId] = useState(searchParams.get('id') || lastResult?.ticket?.ticket_id || '');
   const [ticket, setTicket] = useState<Ticket | null>(null);
+  const [previousTickets, setPreviousTickets] = useState<Ticket[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Debounce the ticket lookup so typing in the search bar doesn't
+  // trigger a fetch (and a loading/disabled toggle) on every keystroke.
   useEffect(() => {
-    if (ticketId) {
-      fetchTicket(ticketId);
-    }
+    if (!ticketId) return;
+    const timer = setTimeout(() => fetchTicket(ticketId), 350);
+    return () => clearTimeout(timer);
   }, [ticketId]);
 
   const fetchTicket = async (id: string) => {
@@ -26,6 +29,10 @@ export function TicketDetailPage() {
       const data = await apiMethods.getTicket(id);
       setTicket(data);
       setError(null);
+      // Load all tickets to find previous runs with the same trace_id
+      const allTickets = await apiMethods.listTickets();
+      const previous = allTickets.filter(t => t.trace_id === data.trace_id && t.ticket_id !== data.ticket_id);
+      setPreviousTickets(previous);
     } catch (e) {
       setError('Failed to load ticket. Ticket may not exist.');
       console.error('Failed to fetch ticket:', e);
@@ -59,7 +66,6 @@ export function TicketDetailPage() {
                 onChange={(e) => setTicketId(e.target.value)}
                 placeholder="e.g., TKT-0001"
                 className="flex-1"
-                disabled={loading}
               />
               <button type="submit" disabled={loading || !ticketId.trim()} className="btn btn-primary whitespace-nowrap">
                 <Search className="w-4 h-4 mr-1" />
@@ -105,7 +111,6 @@ export function TicketDetailPage() {
             onChange={(e) => setTicketId(e.target.value)}
             placeholder="e.g., TKT-0001"
             className="w-64"
-            disabled={loading}
           />
           <button type="submit" disabled={loading || !ticketId.trim()} className="btn btn-primary whitespace-nowrap">
             <Search className="w-4 h-4 mr-1" />
@@ -232,9 +237,47 @@ export function TicketDetailPage() {
                   )}
                 </div>
               </div>
-            </div>
+            )}
           </div>
+
+          {previousTickets.length > 0 && (
+            <div className="card">
+              <h3 className="font-semibold mb-4 flex items-center gap-2">
+                <Clock className="w-5 h-5" />
+                Previous Runs (Same Trace)
+              </h3>
+              <div className="space-y-3">
+                {previousTickets.map((t) => (
+                  <div key={t.ticket_id} className="p-3 bg-slate-800/50 rounded border border-slate-700">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <p className="font-medium">{t.ticket_id}</p>
+                        <p className="text-xs text-slate-400 truncate">{t.title}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className={cn('badge', getSeverityClass(t.severity))}>
+                          {t.severity}
+                        </span>
+                        <span className="badge bg-slate-700 text-slate-300 capitalize">{t.status}</span>
+                      </div>
+                      <button
+                        onClick={() => setTicketId(t.ticket_id)}
+                        className="btn btn-secondary btn-sm"
+                      >
+                        Load
+                      </button>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-2">
+                      Created: {t.created_at ? formatDateTime(t.created_at) : 'N/A'}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
         </div>
       )}
+    </div>
   );
 }
